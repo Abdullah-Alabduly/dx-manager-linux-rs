@@ -19,10 +19,13 @@ pub struct AppConfig {
     pub enable_audio: bool,
     pub decoder: String,
     pub export_dmabuf: bool,
+    /// Clean Samsung DeX desktop with zero HUD clutter by default (toggle anytime with `Alt+I` or `--hud`).
     pub show_hud: bool,
     pub fullscreen: bool,
     pub dynamic_resize: bool,
     pub prefer_usb: bool,
+    pub keep_bluetooth_audio: bool,
+    pub restore_stay_awake_on_stop: bool,
     pub wifi_fallback: Option<String>,
     pub scrcpy_server_path: Option<PathBuf>,
     pub native_dex_jar_path: Option<PathBuf>,
@@ -42,10 +45,12 @@ impl Default for AppConfig {
             enable_audio: true,
             decoder: "auto".to_string(),
             export_dmabuf: true,
-            show_hud: true,
+            show_hud: false,
             fullscreen: false,
             dynamic_resize: true,
             prefer_usb: true,
+            keep_bluetooth_audio: true,
+            restore_stay_awake_on_stop: true,
             wifi_fallback: None,
             scrcpy_server_path: None,
             native_dex_jar_path: None,
@@ -62,6 +67,14 @@ impl AppConfig {
             dirs.config_dir().join("config.toml")
         } else {
             PathBuf::from("dx-manager.toml")
+        }
+    }
+
+    pub fn journal_dir() -> PathBuf {
+        if let Some(dirs) = ProjectDirs::from("io", "dx-manager", "dx-manager") {
+            dirs.config_dir().join("native-dex")
+        } else {
+            std::env::temp_dir().join("dx-manager-native-dex")
         }
     }
 

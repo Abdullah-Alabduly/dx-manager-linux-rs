@@ -12,7 +12,10 @@ use dex_core::DisplayMode;
 use dex_input::plan_dropped_path;
 use dex_media::probe_hardware_decoders;
 use dex_render::probe_vulkan_adapter;
-use dex_transport::{discover_usb_android_devices, AdbClient, VirtualDisplayManager};
+use dex_transport::{
+    discover_usb_android_devices, sha256_hex, AdbClient, VirtualDisplayManager,
+    EMBEDDED_NATIVE_DEX_JAR, EMBEDDED_SCRCPY_SERVER, EMBEDDED_SCRCPY_VERSION,
+};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
@@ -20,7 +23,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "dx-manager",
     version,
-    about = "100% Native Linux Rust rebuild of DX-Manager for Samsung DeX & Android Desktop Mode"
+    about = "100% Native Linux Rust port of DX-Manager: true Samsung Native DeX desktop over USB/Wi-Fi with Vulkan/VA-API/PipeWire"
 )]
 struct Cli {
     /// Path to custom TOML configuration file.
@@ -39,7 +42,7 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
-    /// Benchmark / virtual display resolution (e.g. `1920x1080`, `2560x1440`).
+    /// Samsung DeX desktop resolution (e.g. `1920x1080`, `2560x1440`).
     #[arg(long, default_value = "1920x1080", global = true)]
     resolution: String,
 
@@ -47,11 +50,11 @@ struct Cli {
     #[arg(long, default_value_t = 120)]
     frames: u32,
 
-    /// Virtual display DPI.
+    /// Samsung DeX desktop DPI.
     #[arg(long, global = true)]
     dpi: Option<u32>,
 
-    /// Max frame rate cap (30, 60, or 120).
+    /// Max frame rate cap (30, 60, or 120 for `--legacy-overlay`).
     #[arg(long, global = true)]
     fps: Option<u32>,
 
@@ -67,19 +70,19 @@ struct Cli {
     #[arg(long, global = true)]
     no_audio: bool,
 
-    /// Start with performance HUD hidden (toggle anytime with Alt+I).
+    /// Show the performance HUD overlay on startup (off by default; toggle anytime with Alt+I).
     #[arg(long, global = true)]
-    no_hud: bool,
+    hud: bool,
 
     /// Start window in borderless fullscreen (toggle with Alt+F / F11).
     #[arg(long, global = true)]
     fullscreen: bool,
 
-    /// Explicit path to `scrcpy-server` binary.
+    /// Optional override path to a custom `scrcpy-server` binary (embedded 3.3.4 is used by default).
     #[arg(long, global = true)]
     scrcpy_server: Option<PathBuf>,
 
-    /// Explicit path to `dxm-native-dex.jar` for Samsung Native DeX.
+    /// Optional override path to a custom `dxm-native-dex.jar` (embedded build 13 is used by default).
     #[arg(long, global = true)]
     native_dex_jar: Option<PathBuf>,
 
@@ -89,17 +92,17 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Launch Samsung Native DeX (with automatic fallback to Android Desktop Mode virtual display).
+    /// Launch the real, independent Samsung Native DeX desktop (default action).
     Dex {
-        /// Force Android Virtual Display instead of Samsung Native DeX helper.
+        /// Explicitly opt in to legacy Android `overlay_display_devices` (non-Samsung or 120 FPS).
         #[arg(long)]
-        virtual_display: bool,
+        legacy_overlay: bool,
     },
-    /// Mirror the phone's primary display (display 0).
+    /// Explicitly mirror the phone's primary display (display 0).
     Mirror,
     /// List connected Android devices discovered via pure-Rust `nusb` USB and ADB sockets.
     Devices,
-    /// Check Linux environment readiness (Vulkan, VA-API/NVDEC, PipeWire, Wayland/X11, udev, ADB).
+    /// Check Linux environment readiness (Vulkan, VA-API/NVDEC, PipeWire, Wayland/X11, udev, embedded helpers).
     Doctor,
     /// Pair with Android 11+ Wireless Debugging (`dx-manager pair 192.168.1.10:37123 123456`).
     Pair { endpoint: String, code: String },
@@ -169,8 +172,8 @@ fn main() -> anyhow::Result<()> {
     if cli.no_audio {
         cfg.enable_audio = false;
     }
-    if cli.no_hud {
-        cfg.show_hud = false;
+    if cli.hud {
+        cfg.show_hud = true;
     }
     if cli.fullscreen {
         cfg.fullscreen = true;
@@ -181,12 +184,12 @@ fn main() -> anyhow::Result<()> {
     if let Some(p) = cli.native_dex_jar {
         cfg.native_dex_jar_path = Some(p);
     }
-    let _ = AudioCodec::Opus; // Ensure audio codec enum linked cleanly.
+    let _ = AudioCodec::Opus;
 
     match cli.command {
-        None => run_live_session(&cfg, cli.serial, None),
-        Some(Commands::Dex { virtual_display }) => {
-            let mode = if virtual_display {
+        None => run_live_session(&cfg, cli.serial, Some(DisplayMode::NativeDex)),
+        Some(Commands::Dex { legacy_overlay }) => {
+            let mode = if legacy_overlay {
                 DisplayMode::VirtualDisplay
             } else {
                 DisplayMode::NativeDex
@@ -278,6 +281,7 @@ fn cmd_doctor(json: bool) -> anyhow::Result<()> {
     let display = detect_display_server();
     let udev_installed = std::path::Path::new("/lib/udev/rules.d/99-android-dex.rules").exists()
         || std::path::Path::new("/etc/udev/rules.d/99-android-dex.rules").exists();
+    let native_jar_sha = sha256_hex(EMBEDDED_NATIVE_DEX_JAR);
 
     if json {
         let obj = serde_json::json!({
@@ -286,10 +290,14 @@ fn cmd_doctor(json: bool) -> anyhow::Result<()> {
             "hardware_decoders": hw,
             "pipewire": pw,
             "udev_rules_installed": udev_installed,
+            "embedded_native_dex_jar_bytes": EMBEDDED_NATIVE_DEX_JAR.len(),
+            "embedded_native_dex_jar_sha256": native_jar_sha,
+            "embedded_scrcpy_server_version": EMBEDDED_SCRCPY_VERSION,
+            "embedded_scrcpy_server_bytes": EMBEDDED_SCRCPY_SERVER.len(),
         });
         println!("{}", serde_json::to_string_pretty(&obj)?);
     } else {
-        println!("dx-manager-linux-rs Environment Check");
+        println!("dx-manager-linux-rs v2.0.0 Environment Check");
         println!("  Display server : {display}");
         println!(
             "  Vulkan GPU     : {}",
@@ -310,6 +318,16 @@ fn cmd_doctor(json: bool) -> anyhow::Result<()> {
             } else {
                 "Not running (will use silent fallback)"
             }
+        );
+        println!(
+            "  Native DeX JAR : Embedded ({} bytes, sha256={}...)",
+            EMBEDDED_NATIVE_DEX_JAR.len(),
+            &native_jar_sha[..16]
+        );
+        println!(
+            "  scrcpy-server  : Embedded v{} ({} bytes, zero external scrcpy needed)",
+            EMBEDDED_SCRCPY_VERSION,
+            EMBEDDED_SCRCPY_SERVER.len()
         );
         println!(
             "  USB udev rules : {}",

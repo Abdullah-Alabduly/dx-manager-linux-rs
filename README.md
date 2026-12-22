@@ -9,16 +9,18 @@ Built as a modular 7-crate Rust workspace targeting **sub-16ms** glass-to-glass 
 ## One-Command Install (Ubuntu / Debian)
 
 ```bash
-curl -fsSL https://github.com/Abdullah-Alabduly/dx-manager-linux-rs/releases/download/v1.0.0/dx-manager-linux_1.0.0_amd64.deb -o /tmp/dx-manager.deb && sudo apt-get install -y /tmp/dx-manager.deb && rm -f /tmp/dx-manager.deb
+curl -fsSL https://github.com/Abdullah-Alabduly/dx-manager-linux-rs/releases/download/v2.0.0/dx-manager-linux_2.0.0_amd64.deb -o /tmp/dx-manager.deb && sudo apt-get install -y /tmp/dx-manager.deb && rm -f /tmp/dx-manager.deb
 ```
 
-The `.deb` package automatically installs:
+The `.deb` package is **100% self-contained** (embeds the verified `dxm-native-dex.jar` Samsung DeX activator and `scrcpy-server` 3.3.4 — no external `scrcpy` install needed) and automatically installs:
 - `/usr/bin/dx-manager` (LTO-optimized, stripped native binary)
 - `/lib/udev/rules.d/99-android-dex.rules` (rootless USB/ADB access via `uaccess` + `plugdev`)
 - `/usr/share/applications/dx-manager.desktop` & scalable SVG icon
 
 ### Portable Bundle / AppImage
-Download `dx-manager-linux-1.0.0-x86_64.AppImage` or `dx-manager-linux-1.0.0-x86_64.tar.gz` and verify against `SHA256SUMS.txt` on the [Releases page](https://github.com/Abdullah-Alabduly/dx-manager-linux-rs/releases/tag/v1.0.0).
+Download `dx-manager-linux-2.0.0-x86_64.AppImage` or `dx-manager-linux-2.0.0-x86_64.tar.gz` and verify against `SHA256SUMS.txt` on the [Releases page](https://github.com/Abdullah-Alabduly/dx-manager-linux-rs/releases/tag/v2.0.0).
+
+See [docs/DOTNET_REVERSE_ENGINEERING.md](docs/DOTNET_REVERSE_ENGINEERING.md) for the complete A-to-Z `.NET` reverse-engineering specification and 1-to-1 protocol mapping.
 
 ---
 

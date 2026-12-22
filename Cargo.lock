@@ -576,7 +576,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "dex-audio"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "crossbeam-queue",
  "dex-core",
@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "dex-cli"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "dex-core"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "base64",
  "bytes",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "dex-input"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "arboard",
  "dex-core",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "dex-media"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "bindgen 0.71.1",
  "dex-core",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "dex-render"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "bytemuck",
  "dex-core",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "dex-transport"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "dex-core",
  "nusb",

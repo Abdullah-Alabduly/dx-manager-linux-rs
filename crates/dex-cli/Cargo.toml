@@ -49,5 +49,8 @@ assets = [
     ["../../packaging/icons/dx-manager.svg", "usr/share/icons/hicolor/scalable/apps/dx-manager.svg", "644"],
     ["../../README.md", "usr/share/doc/dx-manager-linux/README.md", "644"],
     ["../../NOTICE.md", "usr/share/doc/dx-manager-linux/NOTICE.md", "644"],
+    ["../../licenses/ScrcpyDex-APACHE-2.0.txt", "usr/share/doc/dx-manager-linux/ScrcpyDex-APACHE-2.0.txt", "644"],
+    ["../../licenses/ScrcpyDex-NOTICE.txt", "usr/share/doc/dx-manager-linux/ScrcpyDex-NOTICE.txt", "644"],
+    ["../../licenses/scrcpy-LICENSE.txt", "usr/share/doc/dx-manager-linux/scrcpy-LICENSE.txt", "644"],
 ]
 maintainer-scripts = "../../packaging/debian/"

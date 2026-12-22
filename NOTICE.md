@@ -14,19 +14,21 @@ and protocol-compatible with [DX-Manager](https://github.com/maze-mei/DX-Manager
   Windows Named Pipes to Linux Unix Domain Sockets), virtual display management rules,
   and keyboard/shortcut ergonomics.
 
-### scrcpy Protocol & Server Compatibility
+### scrcpy Server (v3.3.4)
 - **Source:** https://github.com/Genymobile/scrcpy
 - **Copyright:** Copyright (C) 2018 Genymobile; Copyright (C) 2018-2026 Romain Vimont
-- **License:** Apache License, Version 2.0
-- **Scope:** `dx-manager-linux-rs` implements a native Rust client for the scrcpy
-  video/audio/control socket protocol (H.264/H.265/AV1, Opus/PCM, input/clipboard
-  control messages). No scrcpy C source code or SDL binaries are bundled.
+- **License:** Apache License, Version 2.0 (see `licenses/scrcpy-LICENSE.txt`)
+- **Scope:** `dx-manager-linux-rs` embeds the unmodified Apache-2.0 Android-side `scrcpy-server`
+  (v3.3.4) DEX payload pushed to Android via ADB and implements a 100% native Rust client
+  for its video/audio/control sockets. No scrcpy C client or SDL binaries are bundled.
 
-### ScrcpyDeX Protocol Reference
-- **Source:** https://github.com/Aureliano021/ScrcpyDex
-- **Copyright:** Aureliano Peixoto and ScrcpyDeX contributors
-- **License:** Apache License, Version 2.0
-- **Scope:** Referenced via upstream `NativeDex` helper wire protocol (`DXND1`).
+### ScrcpyDeX / Native DeX Helper (`dxm-native-dex.jar` build 13)
+- **Source:** https://github.com/Aureliano021/ScrcpyDex (adapted by `maze-mei/DX-Manager`)
+- **Copyright:** Aureliano Peixoto and ScrcpyDeX contributors; maze (`DX-Manager`)
+- **License:** Apache License, Version 2.0 (see `licenses/ScrcpyDex-APACHE-2.0.txt` and `licenses/ScrcpyDex-NOTICE.txt`)
+- **Scope:** `dx-manager-linux-rs` embeds the unmodified `dxm-native-dex.jar` helper
+  (SHA-256 `fa143f8726ba08338ac907b868fdd31b742308bffa0e7106f81ecee83484d6ea`) pushed to
+  Android to activate Samsung's loopback Wireless DeX display (`DXND1` wire protocol v7).
 
 ### Android Debug Bridge (ADB) Protocol
 - **Source:** https://android.googlesource.com/platform/packages/modules/adb/

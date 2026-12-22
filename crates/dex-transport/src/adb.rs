@@ -336,6 +336,56 @@ impl AdbClient {
         }
     }
 
+    /// Push an in-memory byte payload (e.g. embedded `dxm-native-dex.jar` or `scrcpy-server`)
+    /// directly to `remote_path` via ADB's native binary `sync:` service.
+    pub async fn sync_push_bytes(
+        &self,
+        serial: &str,
+        bytes: &[u8],
+        remote_path: &str,
+        unix_mode: u32,
+    ) -> Result<u64> {
+        let mut stream = self.open_transport(serial).await?;
+        send_adb_request(&mut stream, "sync:").await?;
+        expect_okay(&mut stream).await?;
+
+        let spec = format!("{remote_path},{unix_mode}");
+        stream.write_all(b"SEND").await?;
+        stream.write_all(&(spec.len() as u32).to_le_bytes()).await?;
+        stream.write_all(spec.as_bytes()).await?;
+
+        for chunk in bytes.chunks(SYNC_DATA_MAX) {
+            stream.write_all(b"DATA").await?;
+            stream
+                .write_all(&(chunk.len() as u32).to_le_bytes())
+                .await?;
+            stream.write_all(chunk).await?;
+        }
+
+        let mtime = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        stream.write_all(b"DONE").await?;
+        stream.write_all(&mtime.to_le_bytes()).await?;
+        stream.flush().await?;
+
+        let mut resp = [0u8; 8];
+        stream.read_exact(&mut resp).await?;
+        if &resp[0..4] == b"OKAY" {
+            let _ = stream.write_all(b"QUIT\0\0\0\0").await;
+            Ok(bytes.len() as u64)
+        } else {
+            let msg_len = u32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]) as usize;
+            let mut err_buf = vec![0u8; msg_len.min(4096)];
+            let _ = stream.read_exact(&mut err_buf).await;
+            Err(DexError::Transport(format!(
+                "ADB sync_push_bytes failed: {}",
+                String::from_utf8_lossy(&err_buf)
+            )))
+        }
+    }
+
     async fn open_transport(&self, serial: &str) -> Result<TcpStream> {
         let mut stream = self.connect().await?;
         send_adb_request(&mut stream, &format!("host:transport:{serial}")).await?;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION_TAG="${1:-v1.0.0}"
+VERSION_TAG="${1:-v2.0.0}"
 VERSION_CLEAN="${VERSION_TAG#v}"
 ARCH="$(uname -m)"
 DEB_ARCH="amd64"
@@ -48,7 +48,7 @@ if [ -f "$ROOT_DIR/packaging/icons/dx-manager.png" ]; then
     cp "$ROOT_DIR/packaging/icons/dx-manager.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/dx-manager.png"
 fi
 cp "$ROOT_DIR/packaging/udev/99-android-dex.rules" "$APPDIR/lib/udev/rules.d/99-android-dex.rules"
-cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/NOTICE.md" "$ROOT_DIR/README.md" "$APPDIR/usr/share/doc/dx-manager-linux/"
+cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/NOTICE.md" "$ROOT_DIR/README.md" "$ROOT_DIR/licenses/"* "$APPDIR/usr/share/doc/dx-manager-linux/"
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env sh
@@ -67,12 +67,13 @@ fi
 
 # Always emit a portable standalone .tar.gz bundle as well
 TAR_STAGE="$DIST_DIR/dx-manager-linux-${VERSION_CLEAN}-${ARCH}"
-mkdir -p "$TAR_STAGE"
+mkdir -p "$TAR_STAGE/licenses"
 cp "$BIN" "$TAR_STAGE/dx-manager"
 cp "$ROOT_DIR/packaging/udev/99-android-dex.rules" "$TAR_STAGE/"
 cp "$ROOT_DIR/packaging/desktop/dx-manager.desktop" "$TAR_STAGE/"
 cp "$ROOT_DIR/packaging/icons/dx-manager.svg" "$TAR_STAGE/"
 cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/NOTICE.md" "$ROOT_DIR/README.md" "$TAR_STAGE/"
+cp "$ROOT_DIR/licenses/"* "$TAR_STAGE/licenses/"
 
 cat > "$TAR_STAGE/install.sh" <<'EOF'
 #!/usr/bin/env bash
