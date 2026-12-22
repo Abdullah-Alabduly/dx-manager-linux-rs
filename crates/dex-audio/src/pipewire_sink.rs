@@ -161,11 +161,11 @@ fn run_pipewire_thread(
 ) {
     pw::init();
 
-    let Ok(mainloop) = pw::main_loop::MainLoop::new(None) else {
+    let Ok(mainloop) = pw::main_loop::MainLoopRc::new(None) else {
         let _ = init_tx.send(false);
         return;
     };
-    let Ok(context) = pw::context::Context::new(&mainloop) else {
+    let Ok(context) = pw::context::ContextBox::new(mainloop.loop_(), None) else {
         let _ = init_tx.send(false);
         return;
     };
@@ -183,7 +183,7 @@ fn run_pipewire_thread(
         *pw::keys::APP_NAME => "dx-manager",
     };
 
-    let Ok(stream) = pw::stream::Stream::new(&core, &cfg.stream_name, props) else {
+    let Ok(stream) = pw::stream::StreamBox::new(&core, &cfg.stream_name, props) else {
         let _ = init_tx.send(false);
         return;
     };

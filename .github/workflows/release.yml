@@ -103,6 +103,8 @@ jobs:
       - name: Upload release artifacts to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: "dx-manager-linux-rs ${{ github.ref_name }}"
+          fail_on_unmatched_files: true
           files: |
             dist/*.deb
             dist/*.AppImage
