@@ -1,17 +1,16 @@
-//! End-to-end integration parity tests simulating an Android phone's ADB daemon,
-//! `NativeDexServer` (`DXND1` v7 on port 37125), and `scrcpy-server` 3.3.4 (`send_dummy_byte=true`)
-//! to verify byte-for-byte parity with the reverse-engineered `.NET` DX-Manager protocol.
+//! End-to-end integration parity tests simulating:
+//! 1. An Android phone's ADB daemon + `NativeDexServer` (`DXND1` v7 on port 37125) to verify
+//!    byte-for-byte parity with the reverse-engineered `.NET` DX-Manager protocol.
+//! 2. `SessionSupervisor` probing a mock system `scrcpy` binary (`--version`), launching with
+//!    adapted flags, streaming logs asynchronously, and tearing down cleanly with zero zombies.
 
 use dex_core::protocol::native_dex::NATIVE_DEX_HELPER_SHA256;
-use dex_core::protocol::scrcpy::{
-    AudioCodec, DeviceMetaHeader, VideoCodec, VideoStreamHeader, DEVICE_NAME_LEN,
-};
-use dex_core::DisplayConfig;
+use dex_core::{DisplayConfig, DisplayMode, SessionSettings};
 use dex_transport::{
-    launch_scrcpy_session, sha256_hex, AdbClient, NativeDexClient, NativeDexLaunchOptions,
-    ScrcpyLaunchOptions, EMBEDDED_NATIVE_DEX_JAR, EMBEDDED_SCRCPY_VERSION,
+    probe_scrcpy_version, sha256_hex, AdbClient, NativeDexClient, NativeDexLaunchOptions,
+    SessionEventMsg, SessionSupervisor, EMBEDDED_NATIVE_DEX_JAR,
 };
-use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -110,7 +109,7 @@ async fn full_dotnet_native_dex_handshake_configure_heartbeat_stop_parity() {
             } else if cmd2.contains("NativeDexServer launch ") {
                 assert!(cmd2
                     .contains("CLASSPATH=/data/local/tmp/dxm-github-native-fa143f8726ba0833.jar"));
-                assert!(cmd2.contains("1920 1080 240 30 basic 1 missing 0 1"));
+                assert!(cmd2.contains("1920 1080 160 30 basic 1 missing 0 1"));
                 let tok = cmd2
                     .split_whitespace()
                     .skip_while(|&s| s != "launch")
@@ -134,7 +133,7 @@ async fn full_dotnet_native_dex_handshake_configure_heartbeat_stop_parity() {
                             match parts[0] {
                                 "ATTACH" => {
                                     let reply =
-                                        format!("DXND1|{tok}|READY|2|1920|1080|240|4242|4243\n");
+                                        format!("DXND1|{tok}|READY|2|1920|1080|160|4242|4243\n");
                                     reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
                                 }
                                 "CONFIGURE" => {
@@ -211,108 +210,82 @@ async fn full_dotnet_native_dex_handshake_configure_heartbeat_stop_parity() {
 }
 
 #[tokio::test]
-async fn scrcpy_launcher_consumes_dummy_byte_and_aligns_dex_video_stream() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+async fn session_supervisor_probes_mock_scrcpy_streams_logs_and_stops_cleanly() {
+    // Bind a dummy loopback listener to satisfy `adb.ensure_server_running()`.
+    let adb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let adb_addr = adb_listener.local_addr().unwrap();
+    let adb_accept =
+        tokio::spawn(async move { while let Ok((_s, _)) = adb_listener.accept().await {} });
 
-    let server_task = tokio::spawn(async move {
-        let mut abstract_count = 0usize;
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let Some(_) = read_adb_cmd(&mut stream).await else {
-                continue;
-            };
-            stream.write_all(b"OKAY").await.unwrap();
-            let Some(cmd2) = read_adb_cmd(&mut stream).await else {
-                continue;
-            };
-            stream.write_all(b"OKAY").await.unwrap();
+    let script_path =
+        std::env::temp_dir().join(format!("dxm-mock-scrcpy-{}.sh", std::process::id()));
+    let script = r#"#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+    echo "scrcpy 3.1.1 <https://github.com/Genymobile/scrcpy>"
+    echo " - SDL: 2.30.8"
+    exit 0
+fi
+trap 'echo "MOCK_SIGTERM_RECEIVED"; exit 0' TERM
+echo "MOCK_ARGS: $*"
+sleep 30 &
+wait $!
+"#;
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-            if cmd2 == "sync:" {
-                let mut tag = [0u8; 4];
-                stream.read_exact(&mut tag).await.unwrap();
-                let mut slen = [0u8; 4];
-                stream.read_exact(&mut slen).await.unwrap();
-                let mut spec = vec![0u8; u32::from_le_bytes(slen) as usize];
-                stream.read_exact(&mut spec).await.unwrap();
-                loop {
-                    stream.read_exact(&mut tag).await.unwrap();
-                    let mut nbuf = [0u8; 4];
-                    stream.read_exact(&mut nbuf).await.unwrap();
-                    let n = u32::from_le_bytes(nbuf) as usize;
-                    if &tag == b"DATA" {
-                        let mut chunk = vec![0u8; n];
-                        stream.read_exact(&mut chunk).await.unwrap();
-                    } else if &tag == b"DONE" {
-                        break;
-                    }
-                }
-                stream.write_all(b"OKAY\0\0\0\0").await.unwrap();
-            } else if cmd2.starts_with("shell:CLASSPATH=") {
-                assert!(cmd2.contains("display_id=2"));
-                assert!(cmd2.contains("send_dummy_byte=true"));
-                tokio::spawn(async move {
-                    let mut b = [0u8; 16];
-                    let _ = stream.read(&mut b).await;
-                });
-            } else if cmd2.starts_with("localabstract:scrcpy_") {
-                abstract_count += 1;
-                if abstract_count == 1 {
-                    // Video socket: 1-byte dummy 0x00 + 64B DeviceMeta + 12B VideoStreamHeader
-                    stream.write_all(&[0x00]).await.unwrap();
-                    let mut meta = [0u8; DEVICE_NAME_LEN];
-                    let name = b"Galaxy S26 Ultra";
-                    meta[..name.len()].copy_from_slice(name);
-                    stream.write_all(&meta).await.unwrap();
-                    let mut hdr = [0u8; VideoStreamHeader::WIRE_LEN];
-                    VideoStreamHeader {
-                        codec: VideoCodec::H264,
-                        width: 1920,
-                        height: 1080,
-                    }
-                    .encode(&mut hdr);
-                    stream.write_all(&hdr).await.unwrap();
-                    stream.flush().await.unwrap();
-                }
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    drop(stream);
-                });
-            }
-        }
-    });
+    let tool = probe_scrcpy_version(Some(script_path.to_str().unwrap()))
+        .await
+        .expect("probe should parse mock scrcpy 3.1.1");
+    assert_eq!((tool.version.major, tool.version.minor), (3, 1));
+    assert!(tool.version.supports_new_display());
 
-    let adb = AdbClient::new(addr);
-    let opts = ScrcpyLaunchOptions {
-        server_path: None,
-        server_version: EMBEDDED_SCRCPY_VERSION.to_string(),
-        display_id: 2,
-        require_secondary_display: true,
-        display_config: DisplayConfig::default(),
-        video_codec: VideoCodec::H264,
-        audio_codec: AudioCodec::Opus,
-        enable_audio: false,
-        stay_awake: true,
-        power_on: false,
-        scid: 0x0000_abcd,
+    let supervisor = Arc::new(SessionSupervisor::new());
+    let (tx, rx) = async_channel::unbounded::<SessionEventMsg>();
+    let settings = SessionSettings {
+        mode: DisplayMode::VirtualDisplay,
+        width: 1920,
+        height: 1080,
+        dpi: 160,
+        ..SessionSettings::default()
     };
 
-    let mut streams = launch_scrcpy_session(&adb, "R5CT999DEX", &opts)
+    supervisor
+        .start(
+            AdbClient::new(adb_addr),
+            "R5CTMOCK".to_string(),
+            "Galaxy S24".to_string(),
+            settings,
+            Some(script_path.to_string_lossy().into_owned()),
+            None,
+            tx,
+        )
         .await
-        .expect("scrcpy session should complete dummy-byte handshake");
+        .expect("supervisor should spawn mock scrcpy");
 
-    let mut meta_buf = [0u8; DEVICE_NAME_LEN];
-    streams.video.read_exact(&mut meta_buf).unwrap();
-    assert_eq!(
-        DeviceMetaHeader::decode(&meta_buf).device_name,
-        "Galaxy S26 Ultra"
+    assert!(supervisor.is_running().await);
+
+    // Wait briefly for stdout log line containing MOCK_ARGS.
+    let mut saw_new_display_arg = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(SessionEventMsg::Log { message, .. })) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+        {
+            if message.contains("MOCK_ARGS:") && message.contains("--new-display=1920x1080/160") {
+                saw_new_display_arg = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_new_display_arg,
+        "mock scrcpy should receive adapted --new-display=1920x1080/160 argument"
     );
 
-    let mut hdr_buf = [0u8; VideoStreamHeader::WIRE_LEN];
-    streams.video.read_exact(&mut hdr_buf).unwrap();
-    let vhdr = VideoStreamHeader::decode(&hdr_buf).unwrap();
-    assert_eq!(vhdr.codec, VideoCodec::H264);
-    assert_eq!(vhdr.width, 1920);
-    assert_eq!(vhdr.height, 1080);
+    // Stop cleanly and confirm zero zombies / supervisor idle.
+    supervisor.stop_and_wait().await;
+    assert!(!supervisor.is_running().await);
 
-    server_task.abort();
+    adb_accept.abort();
+    let _ = std::fs::remove_file(&script_path);
 }

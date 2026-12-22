@@ -4,14 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Core protocol framing (scrcpy, Native DeX DXND1 v7, DXMR transfer), session FSM, drop-oldest ring buffer, shared traits, and telemetry"
+description = "Core Native DeX DXND1 v7 protocol, offline-first TOML config & presets, adaptive scrcpy CLI builder, session FSM, and lightweight Linux resource profiler"
 
 [dependencies]
 base64.workspace = true
-bytes.workspace = true
-crossbeam-queue.workspace = true
+directories.workspace = true
 getrandom.workspace = true
 libc.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
+toml.workspace = true

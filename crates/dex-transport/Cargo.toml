@@ -4,11 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Direct Linux USB (nusb) and native ADB smart-socket transport, wireless ADB, auto-reconnect, and virtual display / Native DeX launcher"
+description = "Event-driven ADB smart-socket client (host:track-devices), Samsung Native DeX DXND1 v7 controller, and managed system scrcpy process supervisor"
 
 [dependencies]
+async-channel.workspace = true
 dex-core.workspace = true
-nusb.workspace = true
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

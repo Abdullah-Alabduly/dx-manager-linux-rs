@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION_TAG="${1:-v2.0.0}"
+VERSION_TAG="${1:-v3.0.0}"
 VERSION_CLEAN="${VERSION_TAG#v}"
 ARCH="$(uname -m)"
 DEB_ARCH="amd64"

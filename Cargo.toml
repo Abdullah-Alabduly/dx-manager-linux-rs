@@ -3,15 +3,12 @@ resolver = "2"
 members = [
     "crates/dex-core",
     "crates/dex-transport",
-    "crates/dex-media",
-    "crates/dex-audio",
-    "crates/dex-input",
-    "crates/dex-render",
+    "crates/dex-ui",
     "crates/dex-cli",
 ]
 
 [workspace.package]
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Abdullah-Alabduly/dx-manager-linux-rs"
@@ -19,28 +16,17 @@ repository = "https://github.com/Abdullah-Alabduly/dx-manager-linux-rs"
 [workspace.dependencies]
 dex-core = { path = "crates/dex-core" }
 dex-transport = { path = "crates/dex-transport" }
-dex-media = { path = "crates/dex-media" }
-dex-audio = { path = "crates/dex-audio" }
-dex-input = { path = "crates/dex-input" }
-dex-render = { path = "crates/dex-render" }
+dex-ui = { path = "crates/dex-ui" }
 
 anyhow = "1.0"
-arboard = { version = "3.7", features = ["wayland-data-control"] }
+async-channel = "2.5"
 base64 = "0.22"
-bindgen = "0.71"
-bytemuck = { version = "1.25", features = ["derive"] }
-bytes = "1.12"
 clap = { version = "4.6", features = ["derive", "env"] }
-crossbeam-queue = "0.3"
 directories = "6.0"
 getrandom = "0.3"
+gtk4 = { version = "0.9", features = ["v4_14"] }
+libadwaita = { version = "0.7", features = ["v1_5"] }
 libc = "0.2"
-nusb = "0.1.14"
-parking_lot = "0.13"
-pipewire = "0.9.2"
-pkg-config = "0.3"
-png = "0.17"
-pollster = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
@@ -48,8 +34,6 @@ tokio = { version = "1.55", features = ["rt-multi-thread", "net", "io-util", "ti
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-wgpu = "24.0.5"
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita", "x11"] }
 
 [profile.release]
 opt-level = 3

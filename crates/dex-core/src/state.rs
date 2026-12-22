@@ -6,15 +6,54 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
 /// Android desktop display launch mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum DisplayMode {
-    /// Samsung Native DeX via `DXND1` v7 helper (with automatic fallback to virtual display).
+    /// Samsung Native DeX via `DXND1` v7 helper (true secondary DeX desktop display).
+    #[default]
     NativeDex,
-    /// Android Desktop Mode / simulated secondary display (`overlay_display_devices` + virtual display).
+    /// Android Desktop Mode / Virtual Display (`scrcpy --new-display=WxH/DPI`).
     VirtualDisplay,
+    /// Dedicated Single-App virtual display window (`scrcpy --new-display=... --start-app=...`).
+    SingleApp,
     /// Mirror physical device display 0.
     Mirror,
+}
+
+impl DisplayMode {
+    pub const ALL: [Self; 4] = [
+        Self::NativeDex,
+        Self::VirtualDisplay,
+        Self::SingleApp,
+        Self::Mirror,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NativeDex => "Samsung Native DeX (True Desktop)",
+            Self::VirtualDisplay => "Android Desktop / Virtual Display (--new-display)",
+            Self::SingleApp => "Single App Window (--new-display + --start-app)",
+            Self::Mirror => "Mirror Phone Screen (Display 0)",
+        }
+    }
+
+    pub fn from_index(idx: u32) -> Self {
+        match idx {
+            1 => Self::VirtualDisplay,
+            2 => Self::SingleApp,
+            3 => Self::Mirror,
+            _ => Self::NativeDex,
+        }
+    }
+
+    pub const fn to_index(self) -> u32 {
+        match self {
+            Self::NativeDex => 0,
+            Self::VirtualDisplay => 1,
+            Self::SingleApp => 2,
+            Self::Mirror => 3,
+        }
+    }
 }
 
 /// Frame-rate policy preserving upstream DX-Manager 120 FPS safety rules:

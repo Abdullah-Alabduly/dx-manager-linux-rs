@@ -1,13 +1,13 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=DX Manager (Linux)
-GenericName=Samsung DeX & Android Desktop Manager
-Comment=Ultra-low-latency native Linux Rust client for Samsung DeX and Android Desktop Mode
-Exec=dx-manager dex
+Name=DX Manager
+GenericName=Samsung DeX & Android Desktop Control Center
+Comment=Ultra-lightweight native Linux Control Center for Samsung DeX and Android Desktop Mode via scrcpy
+Exec=dx-manager
 Icon=dx-manager
 Terminal=false
 Categories=Utility;RemoteAccess;
-Keywords=Samsung;DeX;Android;ADB;Desktop;Wayland;Vulkan;
+Keywords=Samsung;DeX;Android;ADB;scrcpy;Desktop;GTK;
 StartupNotify=true
-StartupWMClass=dx-manager
+StartupWMClass=io.github.abdullah_alabduly.DxManager
