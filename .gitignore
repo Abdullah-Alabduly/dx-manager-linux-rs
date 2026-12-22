@@ -1,0 +1,8 @@
+/target
+/dist
+*.deb
+*.AppImage
+*.tar.gz
+.DS_Store
+*.swp
+*.log

@@ -1,0 +1,19 @@
+[package]
+name = "dex-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-copy demuxer, VA-API/NVDEC/SW H.264/H.265/AV1 hardware video decoder, and pre-allocated DMA-BUF frame pool"
+
+[dependencies]
+dex-core.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+bindgen.workspace = true
+pkg-config.workspace = true
