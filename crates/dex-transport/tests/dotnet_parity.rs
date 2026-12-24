@@ -5,10 +5,13 @@
 //! 3. `.desktop` launcher validation ensuring exact absolute `Exec=/usr/bin/dx-manager` & required keys.
 
 use dex_core::protocol::native_dex::NATIVE_DEX_HELPER_SHA256;
-use dex_core::{ControllerState, DisplayConfig, DisplayMode, HostMonitorInfo, SessionSettings};
+use dex_core::DisplayConfig;
+#[cfg(unix)]
+use dex_core::{ControllerState, DisplayMode, HostMonitorInfo, SessionSettings};
+#[cfg(unix)]
+use dex_transport::{probe_scrcpy_version, SessionActorHandle, SessionCommand, SessionEventMsg};
 use dex_transport::{
-    probe_scrcpy_version, sha256_hex, AdbClient, NativeDexClient, NativeDexLaunchOptions,
-    SessionActorHandle, SessionCommand, SessionEventMsg, EMBEDDED_NATIVE_DEX_JAR,
+    sha256_hex, AdbClient, NativeDexClient, NativeDexLaunchOptions, EMBEDDED_NATIVE_DEX_JAR,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;

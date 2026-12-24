@@ -19,7 +19,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::info;
 
 /// Strict graceful-shutdown window before escalating to forced process kill (1.5s).
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -778,8 +778,12 @@ async fn terminate_child_gracefully(child: &mut Child) {
         }
         match tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, child.wait()).await {
             Ok(Ok(_)) => return,
-            Ok(Err(e)) => warn!("waiting for scrcpy after SIGTERM failed: {e}"),
-            Err(_) => warn!("scrcpy did not exit within 1.5s after SIGTERM; escalating to SIGKILL"),
+            Ok(Err(e)) => tracing::warn!("waiting for scrcpy after SIGTERM failed: {e}"),
+            Err(_) => {
+                tracing::warn!(
+                    "scrcpy did not exit within 1.5s after SIGTERM; escalating to SIGKILL"
+                )
+            }
         }
     }
 

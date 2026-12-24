@@ -186,22 +186,20 @@ fn find_sibling_server(scrcpy_bin: &Path) -> Option<PathBuf> {
     share.filter(|p| p.is_file())
 }
 
+#[cfg(unix)]
 fn is_usable_binary(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
     if !path.is_file() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(path) {
-            return meta.permissions().mode() & 0o111 != 0;
-        }
-        false
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    std::fs::metadata(path)
+        .map(|meta| meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_usable_binary(path: &Path) -> bool {
+    path.is_file()
 }
 
 pub(crate) fn find_in_path(bin: &str) -> Option<PathBuf> {
@@ -317,8 +315,10 @@ mod tests {
 
     #[test]
     fn computes_fhs_and_portable_runtime_dirs_from_exe_path() {
-        let dirs = bundled_runtime_dirs_for_exe(Some(Path::new("/usr/bin/dx-manager")));
-        assert!(dirs.contains(&PathBuf::from("/usr/bin/runtime")));
-        assert!(dirs.contains(&PathBuf::from("/usr/lib/dx-manager/runtime")));
+        let base = Path::new("app_prefix");
+        let exe = base.join("bin").join("dx-manager");
+        let dirs = bundled_runtime_dirs_for_exe(Some(&exe));
+        assert!(dirs.contains(&base.join("bin").join("runtime")));
+        assert!(dirs.contains(&base.join("lib").join("dx-manager").join("runtime")));
     }
 }
