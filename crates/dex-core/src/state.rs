@@ -37,21 +37,93 @@ impl DisplayMode {
         }
     }
 
-    pub fn from_index(idx: u32) -> Self {
-        match idx {
-            1 => Self::VirtualDisplay,
-            2 => Self::SingleApp,
-            3 => Self::Mirror,
-            _ => Self::NativeDex,
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::NativeDex => "Samsung DeX",
+            Self::VirtualDisplay => "Android Desktop",
+            Self::SingleApp => "Single App",
+            Self::Mirror => "Mirror",
+        }
+    }
+}
+
+impl std::fmt::Display for DisplayMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Strictly non-blocking UI/Actor session controller state machine:
+/// `Disconnected` -> `Connecting` -> `Connected` -> `Switching` -> `Disconnecting`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ControllerState {
+    #[default]
+    Disconnected,
+    Connecting {
+        serial: String,
+        mode: DisplayMode,
+    },
+    Connected {
+        serial: String,
+        mode: DisplayMode,
+        display_id: Option<u32>,
+        summary: String,
+    },
+    Switching {
+        serial: String,
+        from_mode: DisplayMode,
+        to_mode: DisplayMode,
+    },
+    Disconnecting {
+        serial: String,
+    },
+}
+
+impl ControllerState {
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Connecting { .. } | Self::Switching { .. } | Self::Disconnecting { .. }
+        )
+    }
+
+    pub fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected { .. })
+    }
+
+    pub fn active_serial(&self) -> Option<&str> {
+        match self {
+            Self::Disconnected => None,
+            Self::Connecting { serial, .. }
+            | Self::Connected { serial, .. }
+            | Self::Switching { serial, .. }
+            | Self::Disconnecting { serial } => Some(serial.as_str()),
         }
     }
 
-    pub const fn to_index(self) -> u32 {
+    pub fn active_mode(&self) -> Option<DisplayMode> {
         match self {
-            Self::NativeDex => 0,
-            Self::VirtualDisplay => 1,
-            Self::SingleApp => 2,
-            Self::Mirror => 3,
+            Self::Disconnected | Self::Disconnecting { .. } => None,
+            Self::Connecting { mode, .. } | Self::Connected { mode, .. } => Some(*mode),
+            Self::Switching { to_mode, .. } => Some(*to_mode),
+        }
+    }
+
+    pub fn status_text(&self) -> String {
+        match self {
+            Self::Disconnected => "Idle (Offline-ready)".to_string(),
+            Self::Connecting { serial, mode } => {
+                format!("Connecting to {serial} ({})...", mode.short_label())
+            }
+            Self::Connected { summary, .. } => summary.clone(),
+            Self::Switching {
+                from_mode, to_mode, ..
+            } => format!(
+                "Switching mode: {} -> {}...",
+                from_mode.short_label(),
+                to_mode.short_label()
+            ),
+            Self::Disconnecting { serial } => format!("Disconnecting {serial}..."),
         }
     }
 }

@@ -1,32 +1,42 @@
-//! `dx-manager` — Ultra-lightweight native Linux Rust Control Center & CLI for Samsung DeX
-//! and Android Desktop Mode powered by the system-installed `scrcpy`.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
+//! `dx-manager` — Cross-platform ultra-lightweight Rust Control Center & CLI for Samsung DeX
+//! and Android Desktop Mode, shipping with bundled `scrcpy` + `adb`.
 //!
-//! Invoking `dx-manager` with no subcommand opens the offline-first native GTK4 + Libadwaita
-//! Control Center immediately (even with no phone connected).
+//! Invoking `dx-manager` with no subcommand opens the offline-first Control Center immediately
+//! (zero dependency on `cwd`, shell `$PATH`, or a connected phone) and records all startup &
+//! panic diagnostics to `~/.local/state/dx-manager/app.log` (Linux) or
+//! `%LOCALAPPDATA%\dx-manager\app.log` (Windows).
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use dex_core::{
-    sample_process_metrics, AppConfig, DisplayMode, KeyboardMode, MouseMode, VideoCodec,
+    sample_process_metrics, AppConfig, DisplayMode, HostMonitorInfo, KeyboardMode, MouseMode,
+    VideoCodec,
 };
 use dex_transport::{
-    detect_adb_binary, probe_scrcpy_version, AdbClient, SessionEventMsg, SessionSupervisor,
+    probe_scrcpy_version, resolve_adb, AdbClient, SessionEventMsg, SessionSupervisor,
     VirtualDisplayManager, EMBEDDED_NATIVE_DEX_JAR,
 };
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "dx-manager",
     version,
-    about = "Ultra-lightweight native Linux Control Center for Samsung DeX & Android Desktop Mode (system scrcpy)",
+    about = "Ultra-lightweight cross-platform Control Center for Samsung DeX & Android Desktop Mode",
     long_about = None
 )]
 struct Cli {
-    /// Optional path to config.toml (default: ~/.config/dx-manager/config.toml).
+    /// Optional path to config.toml.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
@@ -108,18 +118,15 @@ impl From<CliKeyboard> for KeyboardMode {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Launch the offline-first native GTK4 + Libadwaita Control Center (default when no subcommand is given).
+    /// Launch the offline-first cross-platform Control Center (default when no subcommand is given).
     Gui,
 
-    /// Connect directly to a device from the terminal and launch Samsung DeX / Virtual Display via system scrcpy.
+    /// Connect directly to a device from the terminal and launch Samsung DeX / Virtual Display.
     Connect {
-        /// Target ADB serial (auto-selects first authorized device when omitted).
         #[arg(short, long)]
         serial: Option<String>,
-        /// Apply a saved profile preset by name before optional overrides.
         #[arg(long)]
         preset: Option<String>,
-        /// Session launch mode.
         #[arg(long, value_enum)]
         mode: Option<CliMode>,
         #[arg(long)]
@@ -141,6 +148,8 @@ enum Command {
         #[arg(long)]
         no_audio: bool,
         #[arg(long)]
+        windowed: bool,
+        #[arg(long)]
         fullscreen: bool,
         #[arg(long)]
         start_app: Option<String>,
@@ -152,7 +161,7 @@ enum Command {
         json: bool,
     },
 
-    /// Inspect system scrcpy/adb paths, config, embedded helper, and optional idle CPU/RAM self-check.
+    /// Inspect bundled/system scrcpy & adb, host monitor, config, log path, and idle CPU/RAM self-check.
     Doctor {
         /// Run a 1-second idle event-loop benchmark verifying <1% idle CPU & <35 MB RSS.
         #[arg(long)]
@@ -175,16 +184,55 @@ enum Command {
     /// Connect to a Wireless ADB endpoint (`host:port`).
     WirelessConnect { endpoint: String },
 
-    /// Clean up any stale Samsung Native DeX session or `overlay_display_devices` on a device.
+    /// Clean up any stale `overlay_display_devices` state on a device.
     Cleanup {
         #[arg(short, long)]
         serial: Option<String>,
     },
 }
 
+/// On Windows release builds (`windows_subsystem = "windows"`), attach to the parent console
+/// if invoked from PowerShell/cmd/CI so CLI output prints cleanly while desktop clicks stay silent.
+#[cfg(target_os = "windows")]
+fn attach_parent_console_if_cli() {
+    if std::env::args_os().len() > 1 {
+        const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+        extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
+        // SAFETY: Win32 `AttachConsole(ATTACH_PARENT_PROCESS)` is a standard process console query;
+        // failure (e.g. no parent console) is harmless and ignored.
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_parent_console_if_cli() {}
+
 fn main() -> Result<()> {
+    attach_parent_console_if_cli();
+    let log_path = AppConfig::log_file_path();
+    install_crash_and_startup_log(&log_path);
+
     let cli = Cli::parse();
     init_logging(cli.verbose);
+
+    let exe_path = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "<unknown>".to_string());
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "<unknown>".to_string());
+    append_app_log(
+        &log_path,
+        &format!(
+            "STARTUP v{} exe={exe_path} cwd={cwd} cmd={:?}",
+            env!("CARGO_PKG_VERSION"),
+            cli.command
+        ),
+    );
 
     let cfg = match &cli.config {
         Some(path) => AppConfig::load_from(path)
@@ -195,6 +243,7 @@ fn main() -> Result<()> {
     match cli.command.unwrap_or(Command::Gui) {
         Command::Gui => {
             let code = dex_ui::run_control_center(cfg);
+            append_app_log(&log_path, &format!("GUI_EXIT code={code}"));
             if code != 0 {
                 std::process::exit(code);
             }
@@ -205,8 +254,34 @@ fn main() -> Result<()> {
                 .worker_threads(2)
                 .enable_all()
                 .build()?;
-            rt.block_on(run_cli_command(other, cfg))
+            let res = rt.block_on(run_cli_command(other, cfg));
+            if let Err(ref e) = res {
+                append_app_log(&log_path, &format!("CLI_ERROR {e:#}"));
+            }
+            res
         }
+    }
+}
+
+fn install_crash_and_startup_log(log_path: &Path) {
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let panic_path = log_path.to_path_buf();
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        append_app_log(&panic_path, &format!("PANIC {info}"));
+        prev_hook(info);
+    }));
+}
+
+fn append_app_log(path: &Path, line: &str) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "[{ts}] {line}");
     }
 }
 
@@ -222,6 +297,7 @@ fn init_logging(verbose: bool) {
 
 async fn run_cli_command(cmd: Command, mut cfg: AppConfig) -> Result<()> {
     let adb = AdbClient::default().with_custom_adb_path(Some(cfg.paths.adb_path.clone()));
+    let monitor = HostMonitorInfo::detect_primary();
 
     match cmd {
         Command::Gui => unreachable!(),
@@ -246,8 +322,9 @@ async fn run_cli_command(cmd: Command, mut cfg: AppConfig) -> Result<()> {
         }
         Command::Doctor { self_check, json } => {
             let scrcpy_probe = probe_scrcpy_version(Some(&cfg.paths.scrcpy_path)).await;
-            let adb_path = detect_adb_binary(Some(&cfg.paths.adb_path));
+            let adb_resolved = resolve_adb(Some(&cfg.paths.adb_path));
             let cfg_path = AppConfig::default_path();
+            let log_path = AppConfig::log_file_path();
 
             let (idle_cpu_pct, rss_mb) = if self_check {
                 let before = sample_process_metrics();
@@ -255,7 +332,7 @@ async fn run_cli_command(cmd: Command, mut cfg: AppConfig) -> Result<()> {
                 let after = sample_process_metrics();
                 let delta_cpu_ms = (after.cpu_user_ms + after.cpu_sys_ms)
                     .saturating_sub(before.cpu_user_ms + before.cpu_sys_ms);
-                let pct = (delta_cpu_ms as f32) / 10.0; // delta_ms / 1000ms * 100
+                let pct = (delta_cpu_ms as f32) / 10.0;
                 (Some(pct), after.rss_mb)
             } else {
                 (None, sample_process_metrics().rss_mb)
@@ -264,15 +341,22 @@ async fn run_cli_command(cmd: Command, mut cfg: AppConfig) -> Result<()> {
             if json {
                 let report = serde_json::json!({
                     "version": env!("CARGO_PKG_VERSION"),
+                    "host_monitor": monitor,
                     "scrcpy": scrcpy_probe.as_ref().ok().map(|t| serde_json::json!({
+                        "source": t.source.label(),
                         "path": t.path,
+                        "server_path": t.server_path,
                         "version": t.version.to_string(),
                         "supports_new_display": t.version.supports_new_display(),
                         "supports_uhid": t.version.supports_uhid(),
                     })),
                     "scrcpy_error": scrcpy_probe.as_ref().err().map(ToString::to_string),
-                    "adb_path": adb_path,
+                    "adb": adb_resolved.as_ref().map(|a| serde_json::json!({
+                        "source": a.source.label(),
+                        "path": a.path,
+                    })),
                     "config_path": cfg_path,
+                    "log_path": log_path,
                     "embedded_native_dex_jar_bytes": EMBEDDED_NATIVE_DEX_JAR.len(),
                     "rss_mb": rss_mb,
                     "idle_cpu_pct": idle_cpu_pct,
@@ -280,9 +364,11 @@ async fn run_cli_command(cmd: Command, mut cfg: AppConfig) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!("DX Manager v{} — System Doctor", env!("CARGO_PKG_VERSION"));
+                println!("  host monitor:   {} ({})", monitor.label(), monitor.source);
                 match &scrcpy_probe {
                     Ok(t) => println!(
-                        "  scrcpy:         {} (v{}, new-display={}, uhid={})",
+                        "  scrcpy:         [{}] {} (v{}, new-display={}, uhid={})",
+                        t.source.label(),
                         t.path.display(),
                         t.version,
                         t.version.supports_new_display(),
@@ -290,19 +376,23 @@ async fn run_cli_command(cmd: Command, mut cfg: AppConfig) -> Result<()> {
                     ),
                     Err(e) => println!("  scrcpy:         MISSING ({e})"),
                 }
-                println!(
-                    "  adb:            {}",
-                    adb_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "NOT FOUND".to_string())
-                );
+                match &adb_resolved {
+                    Some(a) => println!(
+                        "  adb:            [{}] {}",
+                        a.source.label(),
+                        a.path.display()
+                    ),
+                    None => println!("  adb:            NOT FOUND"),
+                }
                 println!("  config:         {}", cfg_path.display());
+                println!("  app log:        {}", log_path.display());
                 println!(
                     "  native-dex.jar: embedded ({} bytes)",
                     EMBEDDED_NATIVE_DEX_JAR.len()
                 );
-                println!("  memory (RSS):   {rss_mb:.2} MB (budget < 35 MB)");
+                if rss_mb > 0.0 {
+                    println!("  memory (RSS):   {rss_mb:.2} MB (budget < 35 MB)");
+                }
                 if let Some(cpu) = idle_cpu_pct {
                     println!("  idle CPU (1s):  {cpu:.2}% (budget < 1.0%)");
                 }
@@ -363,6 +453,7 @@ async fn run_cli_command(cmd: Command, mut cfg: AppConfig) -> Result<()> {
             mouse,
             keyboard,
             no_audio,
+            windowed,
             fullscreen,
             start_app,
         } => {
@@ -375,12 +466,15 @@ async fn run_cli_command(cmd: Command, mut cfg: AppConfig) -> Result<()> {
                 cfg.session.mode = m.into();
             }
             if let Some(w) = width {
+                cfg.session.auto_resolution = false;
                 cfg.session.width = w;
             }
             if let Some(h) = height {
+                cfg.session.auto_resolution = false;
                 cfg.session.height = h;
             }
             if let Some(d) = dpi {
+                cfg.session.auto_resolution = false;
                 cfg.session.dpi = d;
             }
             if let Some(f) = fps {
@@ -400,6 +494,9 @@ async fn run_cli_command(cmd: Command, mut cfg: AppConfig) -> Result<()> {
             }
             if no_audio {
                 cfg.session.enable_audio = false;
+            }
+            if windowed {
+                cfg.session.fullscreen = false;
             }
             if fullscreen {
                 cfg.session.fullscreen = true;
@@ -423,13 +520,13 @@ async fn run_cli_command(cmd: Command, mut cfg: AppConfig) -> Result<()> {
                     dev.serial.clone(),
                     dev.display_name(),
                     cfg.session,
+                    monitor,
                     scrcpy_custom,
                     adb_custom,
                     tx,
                 )
                 .await?;
 
-            // Forward logs to stdout until scrcpy exits OR user presses Ctrl+C.
             loop {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {
@@ -445,9 +542,13 @@ async fn run_cli_command(cmd: Command, mut cfg: AppConfig) -> Result<()> {
                             Ok(SessionEventMsg::StatusChanged { summary, .. }) => {
                                 println!("[STATUS] {summary}");
                             }
+                            Ok(SessionEventMsg::ErrorToast(err)) => {
+                                eprintln!("[ERROR] {err}");
+                            }
                             Ok(SessionEventMsg::SessionExited { .. }) | Err(_) => {
                                 break;
                             }
+                            Ok(SessionEventMsg::StateChanged(_)) => {}
                         }
                     }
                 }

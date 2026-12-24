@@ -1,4 +1,4 @@
-name: CI & Linux Release
+name: Cross-Platform CI & Release (Linux + Windows)
 
 on:
   push:
@@ -12,17 +12,18 @@ env:
   DEBIAN_FRONTEND: noninteractive
 
 jobs:
-  verify:
-    name: Format, Clippy, Tests & Idle Self-Check
-    runs-on: ubuntu-latest
+  linux-build:
+    name: Linux (Debian/Ubuntu 22.04+ amd64) — Verify & Package
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install native GTK4 & Libadwaita development libraries
+      - name: Install lightweight Linux XCB/packaging tools
         run: |
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y \
-            pkg-config libgtk-4-dev libadwaita-1-dev
+            pkg-config libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
+            desktop-file-utils dpkg-dev fakeroot patchelf squashfs-tools file curl
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -30,6 +31,9 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Validate .desktop launcher entry
+        run: desktop-file-validate packaging/desktop/dx-manager.desktop
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -37,65 +41,121 @@ jobs:
       - name: Run clippy with -D warnings
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run workspace unit tests
+      - name: Run workspace unit & stress tests
         run: cargo test --workspace
+
+      - name: Stage SHA-256 verified scrcpy 5.2 + adb runtime
+        run: |
+          chmod +x scripts/bundle-scrcpy.sh
+          ./scripts/bundle-scrcpy.sh
 
       - name: Build optimized release binary
         run: cargo build --release --locked
 
-      - name: Run headless idle CPU & RAM self-check
+      - name: Verify idle CPU (<1%) and RAM (<35 MB) self-check
         run: ./target/release/dx-manager doctor --self-check
 
-  package-and-release:
-    name: Build .deb, AppImage & Publish Release
-    needs: verify
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+      - name: Install cargo-deb & appimagetool (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cargo install cargo-deb --locked
+          curl -fsSL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -o /tmp/appimagetool
+          chmod +x /tmp/appimagetool
+
+      - name: Package Debian/Ubuntu .deb, AppImage & .tar.gz
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          APPIMAGETOOL_BIN: /tmp/appimagetool
+        run: |
+          chmod +x packaging/debian/postinst packaging/debian/postrm packaging/build-release-artifacts.sh
+          ./packaging/build-release-artifacts.sh "${GITHUB_REF_NAME}"
+          dpkg-deb --info dist/*.deb
+          rm -f dist/SHA256SUMS.txt
+
+      - name: Upload Linux release artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: |
+            dist/*.deb
+            dist/*.AppImage
+            dist/*.tar.gz
+
+  windows-build:
+    name: Windows (x86_64) — Verify & Package
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install build and packaging dependencies
-        run: |
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y \
-            pkg-config libgtk-4-dev libadwaita-1-dev \
-            dpkg-dev fakeroot patchelf squashfs-tools file curl
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install cargo-deb
-        run: cargo install cargo-deb --locked
+      - name: Run clippy with -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Build release binary
+      - name: Run workspace unit & stress tests
+        run: cargo test --workspace
+
+      - name: Stage SHA-256 verified Windows scrcpy 5.2 + adb runtime
+        shell: pwsh
+        run: .\scripts\bundle-scrcpy.ps1
+
+      - name: Build optimized release binary
         run: cargo build --release --locked
 
-      - name: Install appimagetool
-        run: |
-          curl -fsSL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -o /tmp/appimagetool
-          chmod +x /tmp/appimagetool
+      - name: Verify Windows doctor self-check
+        shell: pwsh
+        run: .\target\release\dx-manager.exe doctor --self-check
 
-      - name: Package .deb, AppImage, tar.gz, and SHA256SUMS.txt
-        env:
-          APPIMAGETOOL_BIN: /tmp/appimagetool
-        run: |
-          chmod +x packaging/debian/postinst packaging/build-release-artifacts.sh
-          ./packaging/build-release-artifacts.sh "${GITHUB_REF_NAME}"
+      - name: Package Windows NSIS .exe installer & portable .zip
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: .\packaging\build-windows-artifacts.ps1 -VersionTag "${{ github.ref_name }}"
 
-      - name: Upload release artifacts to GitHub Release
+      - name: Upload Windows release artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            dist/*.exe
+            dist/*.zip
+
+  publish-release:
+    name: Publish Cross-Platform GitHub Release
+    needs: [linux-build, windows-build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd release-dist
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Upload Linux & Windows artifacts to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "dx-manager-linux-rs ${{ github.ref_name }}"
+          name: "dx-manager ${{ github.ref_name }} (Linux + Windows)"
           fail_on_unmatched_files: true
           files: |
-            dist/*.deb
-            dist/*.AppImage
-            dist/*.tar.gz
-            dist/SHA256SUMS.txt
+            release-dist/*.deb
+            release-dist/*.AppImage
+            release-dist/*.tar.gz
+            release-dist/*.exe
+            release-dist/*.zip
+            release-dist/SHA256SUMS.txt
           generate_release_notes: true

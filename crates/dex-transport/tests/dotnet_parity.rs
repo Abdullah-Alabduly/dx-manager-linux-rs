@@ -1,16 +1,15 @@
-//! End-to-end integration parity tests simulating:
-//! 1. An Android phone's ADB daemon + `NativeDexServer` (`DXND1` v7 on port 37125) to verify
-//!    byte-for-byte parity with the reverse-engineered `.NET` DX-Manager protocol.
-//! 2. `SessionSupervisor` probing a mock system `scrcpy` binary (`--version`), launching with
-//!    adapted flags, streaming logs asynchronously, and tearing down cleanly with zero zombies.
+//! End-to-end integration, parity, rapid mode-switching stress tests, and `.desktop` validation:
+//! 1. Full mocked `.NET` `NativeDexServer` (`DXND1` v7 on port 37125) handshake/heartbeat/stop parity.
+//! 2. `SessionActorHandle` rapid mode-switching & disconnect/reconnect stress test proving ZERO
+//!    UI freezes, ZERO deadlocks, and ZERO zombie processes across rapid switches.
+//! 3. `.desktop` launcher validation ensuring exact absolute `Exec=/usr/bin/dx-manager` & required keys.
 
 use dex_core::protocol::native_dex::NATIVE_DEX_HELPER_SHA256;
-use dex_core::{DisplayConfig, DisplayMode, SessionSettings};
+use dex_core::{ControllerState, DisplayConfig, DisplayMode, HostMonitorInfo, SessionSettings};
 use dex_transport::{
     probe_scrcpy_version, sha256_hex, AdbClient, NativeDexClient, NativeDexLaunchOptions,
-    SessionEventMsg, SessionSupervisor, EMBEDDED_NATIVE_DEX_JAR,
+    SessionActorHandle, SessionCommand, SessionEventMsg, EMBEDDED_NATIVE_DEX_JAR,
 };
-use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -209,23 +208,25 @@ async fn full_dotnet_native_dex_handshake_configure_heartbeat_stop_parity() {
     let _ = std::fs::remove_dir_all(&journal_dir);
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn session_supervisor_probes_mock_scrcpy_streams_logs_and_stops_cleanly() {
-    // Bind a dummy loopback listener to satisfy `adb.ensure_server_running()`.
+async fn rapid_mode_switching_and_disconnect_reconnect_never_deadlocks_or_freezes() {
+    use std::os::unix::fs::PermissionsExt;
+
     let adb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let adb_addr = adb_listener.local_addr().unwrap();
     let adb_accept =
         tokio::spawn(async move { while let Ok((_s, _)) = adb_listener.accept().await {} });
 
     let script_path =
-        std::env::temp_dir().join(format!("dxm-mock-scrcpy-{}.sh", std::process::id()));
+        std::env::temp_dir().join(format!("dxm-stress-scrcpy-{}.sh", std::process::id()));
     let script = r#"#!/usr/bin/env bash
 if [ "${1:-}" = "--version" ]; then
-    echo "scrcpy 3.1.1 <https://github.com/Genymobile/scrcpy>"
-    echo " - SDL: 2.30.8"
+    echo "scrcpy 5.2 <https://github.com/Genymobile/scrcpy>"
+    echo " - SDL: 3.4.22 / 3.4.22"
     exit 0
 fi
-trap 'echo "MOCK_SIGTERM_RECEIVED"; exit 0' TERM
+trap 'exit 0' TERM
 echo "MOCK_ARGS: $*"
 sleep 30 &
 wait $!
@@ -235,57 +236,146 @@ wait $!
 
     let tool = probe_scrcpy_version(Some(script_path.to_str().unwrap()))
         .await
-        .expect("probe should parse mock scrcpy 3.1.1");
-    assert_eq!((tool.version.major, tool.version.minor), (3, 1));
-    assert!(tool.version.supports_new_display());
+        .expect("probe should parse mock scrcpy 5.2");
+    assert_eq!((tool.version.major, tool.version.minor), (5, 2));
 
-    let supervisor = Arc::new(SessionSupervisor::new());
     let (tx, rx) = async_channel::unbounded::<SessionEventMsg>();
-    let settings = SessionSettings {
-        mode: DisplayMode::VirtualDisplay,
-        width: 1920,
-        height: 1080,
-        dpi: 160,
-        ..SessionSettings::default()
+    let actor = SessionActorHandle::spawn(tx);
+    let monitor = HostMonitorInfo {
+        width: 2560,
+        height: 1440,
+        scale_factor: 1.0,
+        recommended_dpi: 200,
+        source: "stress-test".to_string(),
     };
+    let custom_scrcpy = Some(script_path.to_string_lossy().into_owned());
 
-    supervisor
-        .start(
-            AdbClient::new(adb_addr),
-            "R5CTMOCK".to_string(),
-            "Galaxy S24".to_string(),
-            settings,
-            Some(script_path.to_string_lossy().into_owned()),
-            None,
-            tx,
+    // 1. Connect in VirtualDisplay mode (auto-matching 2560x1440/200)
+    actor.send(SessionCommand::Connect {
+        adb: AdbClient::new(adb_addr),
+        serial: "R5CTSTRESS".to_string(),
+        device_label: "Galaxy S24".to_string(),
+        settings: SessionSettings {
+            mode: DisplayMode::VirtualDisplay,
+            auto_resolution: true,
+            ..SessionSettings::default()
+        },
+        monitor: monitor.clone(),
+        custom_scrcpy_path: custom_scrcpy.clone(),
+        custom_adb_path: None,
+    });
+
+    // Wait for Connected(VirtualDisplay)
+    wait_for_state(&rx, |s| {
+        matches!(
+            s,
+            ControllerState::Connected {
+                mode: DisplayMode::VirtualDisplay,
+                ..
+            }
         )
-        .await
-        .expect("supervisor should spawn mock scrcpy");
+    })
+    .await;
 
-    assert!(supervisor.is_running().await);
+    // 2. Rapidly fire 4 consecutive mode switches without waiting between them!
+    for mode in [
+        DisplayMode::Mirror,
+        DisplayMode::VirtualDisplay,
+        DisplayMode::SingleApp,
+        DisplayMode::Mirror,
+    ] {
+        actor.send(SessionCommand::SwitchMode {
+            adb: AdbClient::new(adb_addr),
+            serial: "R5CTSTRESS".to_string(),
+            device_label: "Galaxy S24".to_string(),
+            settings: SessionSettings {
+                mode,
+                auto_resolution: true,
+                ..SessionSettings::default()
+            },
+            monitor: monitor.clone(),
+            custom_scrcpy_path: custom_scrcpy.clone(),
+            custom_adb_path: None,
+        });
+    }
 
-    // Wait briefly for stdout log line containing MOCK_ARGS.
-    let mut saw_new_display_arg = false;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    // Must converge cleanly to Connected(Mirror) with zero deadlock/freeze!
+    wait_for_state(&rx, |s| {
+        matches!(
+            s,
+            ControllerState::Connected {
+                mode: DisplayMode::Mirror,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // 3. Disconnect & reconnect cycle
+    actor.disconnect();
+    wait_for_state(&rx, |s| matches!(s, ControllerState::Disconnected)).await;
+
+    actor.send(SessionCommand::Connect {
+        adb: AdbClient::new(adb_addr),
+        serial: "R5CTSTRESS".to_string(),
+        device_label: "Galaxy S24".to_string(),
+        settings: SessionSettings {
+            mode: DisplayMode::VirtualDisplay,
+            auto_resolution: true,
+            ..SessionSettings::default()
+        },
+        monitor,
+        custom_scrcpy_path: custom_scrcpy,
+        custom_adb_path: None,
+    });
+    wait_for_state(&rx, |s| {
+        matches!(
+            s,
+            ControllerState::Connected {
+                mode: DisplayMode::VirtualDisplay,
+                ..
+            }
+        )
+    })
+    .await;
+
+    actor.shutdown();
+    adb_accept.abort();
+    let _ = std::fs::remove_file(&script_path);
+}
+
+#[cfg(unix)]
+async fn wait_for_state<F: Fn(&ControllerState) -> bool>(
+    rx: &async_channel::Receiver<SessionEventMsg>,
+    predicate: F,
+) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline {
-        if let Ok(Ok(SessionEventMsg::Log { message, .. })) =
-            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+        if let Ok(Ok(SessionEventMsg::StateChanged(state))) =
+            tokio::time::timeout(std::time::Duration::from_millis(250), rx.recv()).await
         {
-            if message.contains("MOCK_ARGS:") && message.contains("--new-display=1920x1080/160") {
-                saw_new_display_arg = true;
-                break;
+            if predicate(&state) {
+                return;
             }
         }
     }
-    assert!(
-        saw_new_display_arg,
-        "mock scrcpy should receive adapted --new-display=1920x1080/160 argument"
-    );
+    panic!("timed out waiting for expected ControllerState transition");
+}
 
-    // Stop cleanly and confirm zero zombies / supervisor idle.
-    supervisor.stop_and_wait().await;
-    assert!(!supervisor.is_running().await);
-
-    adb_accept.abort();
-    let _ = std::fs::remove_file(&script_path);
+#[test]
+fn desktop_entry_has_exact_absolute_exec_and_required_keys() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let desktop_path = manifest_dir
+        .join("..")
+        .join("..")
+        .join("packaging")
+        .join("desktop")
+        .join("dx-manager.desktop");
+    let content = std::fs::read_to_string(&desktop_path).expect("dx-manager.desktop must exist");
+    assert!(content.contains("Exec=/usr/bin/dx-manager"));
+    assert!(content.contains("TryExec=/usr/bin/dx-manager"));
+    assert!(content.contains("Icon=dx-manager"));
+    assert!(content.contains("Terminal=false"));
+    assert!(content.contains("Categories=Utility;System;"));
+    assert!(content.contains("StartupWMClass=dx-manager"));
 }

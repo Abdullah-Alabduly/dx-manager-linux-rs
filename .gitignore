@@ -1,8 +1,9 @@
 /target
 /dist
+/staging
+**/*.rs.bk
+.DS_Store
 *.deb
 *.AppImage
-*.tar.gz
-.DS_Store
-*.swp
-*.log
+*.exe
+*.zip

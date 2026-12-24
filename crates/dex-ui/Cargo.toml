@@ -4,13 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Ultra-lightweight native GTK4 + Libadwaita offline-first Control Center for DX Manager (0% idle GPU spin, <1% idle CPU)"
+description = "Unified cross-platform reactive Rust Control Center (Linux Debian/Ubuntu + Windows) built on iced tiny-skia (0% idle GPU spin, <1% idle CPU)"
 
 [dependencies]
 async-channel.workspace = true
 dex-core.workspace = true
 dex-transport.workspace = true
-gtk4.workspace = true
-libadwaita.workspace = true
+iced.workspace = true
 tokio.workspace = true
 tracing.workspace = true

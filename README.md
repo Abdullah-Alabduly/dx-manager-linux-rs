@@ -1,66 +1,48 @@
-# DX Manager for Linux (`dx-manager-linux-rs` v3.0.0)
+# DX Manager (`dx-manager-linux-rs` v4.0.0 — Linux Debian/Ubuntu & Windows)
 
-Ultra-lightweight, whisper-quiet native Linux Rust rebuild of [`maze-mei/DX-Manager`](https://github.com/maze-mei/DX-Manager) for **Samsung DeX** and **Android Desktop Mode** — built with **native GTK4 + Libadwaita** and powered by your system-installed **`scrcpy`**.
+Ultra-lightweight, whisper-quiet, **self-contained** cross-platform Rust rebuild of [`maze-mei/DX-Manager`](https://github.com/maze-mei/DX-Manager) for **Samsung DeX** and **Android Desktop Mode**.
 
-Designed specifically for **Ubuntu / Debian `amd64`** (including Intel integrated GPUs) with **0.0% idle CPU**, **0% idle GPU spin**, and **< 35 MB idle RAM**.
-
----
-
-## Why `v3.0.0` Is Whisper-Quiet
-
-- **Zero Idle GPU/CPU Spin:** Purely event-driven native **GTK4 + Libadwaita** (`GMainLoop`) — zero continuous redraw loops (`ControlFlow::Poll` removed completely).
-- **Zero Polling Loops:** Uses persistent **`adb host:track-devices`** sockets for instant USB & Wi-Fi plug/unplug detection without ever spawning `adb devices` in a loop.
-- **Delegates Video/Audio/Input to System `scrcpy`:** Automatically detects your installed `scrcpy` binary (`PATH` or custom path), parses `scrcpy --version`, and dynamically adapts CLI flags across `scrcpy` 2.x, 3.x, 4.x, and 5.x.
-- **Offline-First Control Center:** Opens immediately **without** a phone connected so you can configure presets, resolution, DPI, bitrate, FPS, codecs, mouse/keyboard modes, and wireless settings first, then plug in and click **Connect**.
-- **True Samsung Native DeX:** Embeds the verified `dxm-native-dex.jar` (`DXND1` v7 loopback `SemWifiDisplayConfig` protocol) to launch an independent Samsung DeX secondary display (`display_id > 0`) — never accidental phone-screen mirroring or overlays.
+Ships with **bundled open-source `scrcpy 5.2`, `scrcpy-server`, and `adb`** (Apache-2.0) — works **out of the box** on **Debian, Ubuntu 22.04/24.04+, and Windows `x86_64`** with **0% idle GPU spin** and **< 1% idle CPU**.
 
 ---
 
-## One-Line Ubuntu / Debian Install or Upgrade (`v3.0.0`)
+## Highlights in `v4.0.0`
+
+- **Self-Contained Bundled `scrcpy 5.2` + `adb`:** Zero external dependencies — resolves bundled runtime relative to the installed executable (never breaks when launched from a desktop menu icon!).
+- **Identical Reactive Cross-Platform UI (`iced` `tiny-skia`):** Pure event-driven software 2D UI across **Debian**, **Ubuntu**, and **Windows** (`0.0%` idle CPU, `0%` idle GPU spin, `< 35 MB` RSS).
+- **Offline-First Startup (< 500ms):** Opens immediately without a connected phone; all settings & presets are editable offline and auto-saved, while event-driven `adb host:track-devices` detects USB/Wi-Fi devices automatically.
+- **Zero-Freeze Asynchronous Mode Switching:** Strict background `SessionActor` state machine (`Disconnected` → `Connecting` → `Connected` → `Switching` → `Disconnecting`) with 1.5s graceful `SIGTERM` → forced kill → child reaping and rapid switch coalescing.
+- **Auto Host Monitor Fullscreen:** Automatically detects primary monitor resolution & scaling factor on Linux (Wayland/X11) and Windows, defaulting to **"Auto (Match Monitor & Fullscreen)"**.
+- **Authentic Samsung DeX Input & Shortcuts:** Built directly from our [Samsung DeX Input & Shortcut Study](docs/SAMSUNG_DEX_INPUT_STUDY.md):
+  - `--keyboard=uhid` (native `Ctrl+C`, `Ctrl+V`, `Ctrl+S`, `Ctrl+X`, `Ctrl+A`, `Ctrl+Z`, `Alt+Tab`, `Super`, and Arabic/English physical layouts via `Right Ctrl + K`).
+  - `--shortcut-mod=rctrl` (so `scrcpy` NEVER steals Left Ctrl, Left Alt, or Left Super!).
+  - `--mouse=sdk --mouse-bind=++++:bhsn` (seamless cursor with genuine Samsung DeX Right-Click context menus instead of Back!).
+- **Persistent Startup & Crash Logging:** Automatically logs to `~/.local/state/dx-manager/app.log` (Linux) or `%LOCALAPPDATA%\dx-manager\app.log` (Windows).
+
+---
+
+## One-Line Debian / Ubuntu Install or Upgrade (`v4.0.0`)
 
 ```bash
-curl -fsSL https://github.com/Abdullah-Alabduly/dx-manager-linux-rs/releases/download/v3.0.0/dx-manager-linux_3.0.0_amd64.deb -o /tmp/dx-manager.deb && sudo apt-get update && sudo apt-get install -y /tmp/dx-manager.deb scrcpy adb
+curl -fsSL https://github.com/Abdullah-Alabduly/dx-manager-linux-rs/releases/download/v4.0.0/dx-manager-linux_4.0.0_amd64.deb -o /tmp/dx-manager.deb && sudo apt-get update && sudo apt-get install -y /tmp/dx-manager.deb
 ```
 
-Or run the portable AppImage (`x86_64`):
+> No separate `scrcpy` or `adb` installation is required — both are bundled and verified inside `/usr/lib/dx-manager/runtime/`.
+
+### Portable Linux `AppImage` (`x86_64`)
 
 ```bash
-curl -fsSL https://github.com/Abdullah-Alabduly/dx-manager-linux-rs/releases/download/v3.0.0/dx-manager-linux-3.0.0-x86_64.AppImage -o dx-manager.AppImage && chmod +x dx-manager.AppImage && ./dx-manager.AppImage
+curl -fsSL https://github.com/Abdullah-Alabduly/dx-manager-linux-rs/releases/download/v4.0.0/dx-manager-linux-4.0.0-x86_64.AppImage -o dx-manager.AppImage && chmod +x dx-manager.AppImage && ./dx-manager.AppImage
 ```
 
----
+### Windows (`x86_64`)
 
-## Features
-
-- **Offline-First Control Center (`dx-manager`):**
-  - **Connect & Devices:** Instant USB & Wi-Fi device panel (model, serial, Android version, transport badge), **Connect / Launch Desktop** & **Disconnect** buttons, saved **Profiles & Presets**, and **Wireless ADB** (`Enable TCP/IP`, `Pair`, `Connect`).
-  - **Display & Media:** Samsung Native DeX, Android Virtual Display (`--new-display=WxH/DPI`), Single-App Window (`--start-app`), or Mirror; resolution presets (`720p`, `1600×900`, `1080p`, `1440p`, Custom `W×H`), DPI (`120–480`), FPS (`30`/`60`/`120` with Samsung 120 FPS safety policy), bitrate (`4M–32M`), video codec (`H.264`/`H.265`/`AV1`), audio forwarding & codec (`Opus`/`AAC`/`FLAC`/`Raw`), Keep Bluetooth Audio, Turn Phone Screen Off, Stay Awake, Fullscreen, Borderless, Always-on-Top.
-  - **Input & System:** Mouse (`UHID`/`SDK`/`AOA`), Keyboard (`UHID`/`SDK` with full Arabic & English layout/IME support), automatic clipboard sync, shortcut modifier, custom `scrcpy`/`adb` paths, extra CLI args (with reserved-flag guard), and **Preview Command**.
-  - **Expandable Diagnostics & Live Logs:** Real-time `scrcpy` + Native DeX + ADB log streaming, Copy/Clear buttons, and on-demand RSS memory readout.
-  - **Persistent Config:** Saved automatically to `~/.config/dx-manager/config.toml`.
-- **Full CLI Support:**
-  - `dx-manager` / `dx-manager gui` — open the native Control Center
-  - `dx-manager connect --preset "Samsung DeX 1080p"` — launch directly from terminal
-  - `dx-manager devices` — list USB & Wi-Fi ADB devices
-  - `dx-manager doctor --self-check` — verify `scrcpy`, `adb`, config, and idle CPU/RAM budgets
-  - `dx-manager tcpip` / `dx-manager pair <IP:PORT> <CODE>` / `dx-manager wireless-connect <IP:PORT>`
-  - `dx-manager cleanup` — clear stale `overlay_display_devices` state
+Download the **Windows Installer (`.exe`)** or **Portable `.zip`** from the [v4.0.0 Release Page](https://github.com/Abdullah-Alabduly/dx-manager-linux-rs/releases/tag/v4.0.0). Both include bundled `scrcpy.exe`, `scrcpy-server`, and `adb.exe`.
 
 ---
 
-## Build From Source
+## Documentation
 
-```bash
-sudo apt-get install -y pkg-config libgtk-4-dev libadwaita-1-dev scrcpy adb
-cargo build --release
-./target/release/dx-manager doctor --self-check
-./target/release/dx-manager
-```
-
----
-
-## Architecture & Engineering Documentation
-
-- [Full `.NET` Audit & `v3.0.0` Architecture](docs/FULL_ENGINEERING_AUDIT.md)
-- [`.NET` Reverse Engineering Blueprint](docs/DOTNET_REVERSE_ENGINEERING.md)
+- [Samsung DeX Input & Shortcut Study](docs/SAMSUNG_DEX_INPUT_STUDY.md)
+- [Full `.NET` Audit & Architecture](docs/FULL_ENGINEERING_AUDIT.md)
 - [Licensing & Attribution (`MIT` + `Apache-2.0`)](NOTICE.md)

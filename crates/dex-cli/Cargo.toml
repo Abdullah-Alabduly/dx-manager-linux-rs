@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Ultra-lightweight Linux Rust Control Center & CLI for Samsung DeX and Android Desktop Mode powered by system scrcpy"
+description = "Cross-platform ultra-lightweight Linux & Windows Control Center for Samsung DeX and Android Desktop Mode with bundled scrcpy"
 
 [[bin]]
 name = "dx-manager"
@@ -25,26 +25,32 @@ tracing-subscriber.workspace = true
 [package.metadata.deb]
 name = "dx-manager-linux"
 maintainer = "Abdullah-Alabduly <abdullah@users.noreply.github.com>"
-copyright = "2026, Abdullah-Alabduly & maze (MIT)"
+copyright = "2026, Abdullah-Alabduly & maze (MIT) + Genymobile scrcpy (Apache-2.0)"
 license-file = ["../../LICENSE", "0"]
 extended-description = """
-Ultra-lightweight native Linux Rust Control Center for Samsung DeX and Android Desktop Mode.
-Built with event-driven GTK4 + Libadwaita (0% idle GPU spin, <1% idle CPU, <35 MB RAM),
-persistent ADB track-devices discovery, embedded Samsung Native DeX (DXND1 v7) activation,
-offline-first profile configuration, and version-adaptive system scrcpy orchestration.
+Ultra-lightweight cross-platform Rust Control Center for Samsung DeX and Android Desktop Mode.
+Ships self-contained with bundled open-source scrcpy 5.2, scrcpy-server, and adb — zero external
+dependencies required. Features 0% idle GPU spin (<1% idle CPU), offline-first startup, automatic
+host monitor fullscreen scaling, Authentic Samsung DeX input (--keyboard=uhid, --shortcut-mod=rctrl,
+--mouse-bind=++++:bhsn), and non-blocking asynchronous mode switching.
 """
 depends = "$auto"
-recommends = "scrcpy, adb | android-tools-adb"
 section = "utils"
 priority = "optional"
 assets = [
     ["target/release/dx-manager", "usr/bin/dx-manager", "755"],
+    ["../../staging/runtime/scrcpy", "usr/lib/dx-manager/runtime/scrcpy", "755"],
+    ["../../staging/runtime/adb", "usr/lib/dx-manager/runtime/adb", "755"],
+    ["../../staging/runtime/scrcpy-server", "usr/lib/dx-manager/runtime/scrcpy-server", "644"],
+    ["../../staging/runtime/LICENSE", "usr/lib/dx-manager/runtime/LICENSE", "644"],
     ["../../packaging/udev/99-android-dex.rules", "lib/udev/rules.d/99-android-dex.rules", "644"],
     ["../../packaging/desktop/dx-manager.desktop", "usr/share/applications/dx-manager.desktop", "644"],
     ["../../packaging/icons/dx-manager.svg", "usr/share/icons/hicolor/scalable/apps/dx-manager.svg", "644"],
+    ["../../packaging/icons/dx-manager.png", "usr/share/icons/hicolor/256x256/apps/dx-manager.png", "644"],
     ["../../README.md", "usr/share/doc/dx-manager-linux/README.md", "644"],
     ["../../NOTICE.md", "usr/share/doc/dx-manager-linux/NOTICE.md", "644"],
     ["../../licenses/ScrcpyDex-APACHE-2.0.txt", "usr/share/doc/dx-manager-linux/ScrcpyDex-APACHE-2.0.txt", "644"],
     ["../../licenses/ScrcpyDex-NOTICE.txt", "usr/share/doc/dx-manager-linux/ScrcpyDex-NOTICE.txt", "644"],
+    ["../../licenses/scrcpy-LICENSE.txt", "usr/share/doc/dx-manager-linux/scrcpy-LICENSE.txt", "644"],
 ]
 maintainer-scripts = "../../packaging/debian/"

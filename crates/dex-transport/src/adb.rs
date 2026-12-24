@@ -120,43 +120,9 @@ impl AdbDevice {
     }
 }
 
-/// Auto-detect the `adb` executable via custom path, `PATH`, or common Linux SDK locations.
+/// Auto-detect the `adb` executable via custom path -> bundled runtime -> system `PATH`.
 pub fn detect_adb_binary(custom_path: Option<&str>) -> Option<PathBuf> {
-    if let Some(custom) = custom_path {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    if let Some(found) = find_in_path("adb") {
-        return Some(found);
-    }
-    for candidate in [
-        "/usr/bin/adb",
-        "/usr/local/bin/adb",
-        "/opt/android-sdk/platform-tools/adb",
-        "/snap/bin/adb",
-    ] {
-        let p = PathBuf::from(candidate);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-pub(crate) fn find_in_path(bin: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    crate::bundled::resolve_adb(custom_path).map(|t| t.path)
 }
 
 /// Pure-Rust async ADB smart-socket client (`127.0.0.1:5037`).
@@ -198,22 +164,24 @@ impl AdbClient {
             return Ok(());
         }
         let adb_bin = detect_adb_binary(self.custom_adb_path.as_deref())
-            .unwrap_or_else(|| PathBuf::from("adb"));
+            .unwrap_or_else(|| PathBuf::from(crate::bundled::adb_exe_name()));
         info!(
             "ADB daemon not running on {}; invoking `{} start-server`",
             self.addr,
             adb_bin.display()
         );
-        let status = tokio::process::Command::new(&adb_bin)
-            .arg("start-server")
-            .status()
-            .await
-            .map_err(|e| {
-                DexError::Transport(format!(
-                    "failed to launch `{} start-server` (install `adb` via `sudo apt install adb`): {e}",
-                    adb_bin.display()
-                ))
-            })?;
+        let mut cmd = tokio::process::Command::new(&adb_bin);
+        cmd.arg("start-server")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        crate::bundled::configure_background_command(&mut cmd);
+        let status = cmd.status().await.map_err(|e| {
+            DexError::Transport(format!(
+                "failed to launch `{} start-server`: {e}",
+                adb_bin.display()
+            ))
+        })?;
         if !status.success() {
             return Err(DexError::Transport(format!(
                 "`adb start-server` exited with status {status}"

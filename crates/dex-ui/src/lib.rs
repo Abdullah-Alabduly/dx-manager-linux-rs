@@ -1,1642 +1,1569 @@
-//! Ultra-lightweight, purely event-driven native **GTK4 + Libadwaita** Control Center.
+//! Unified cross-platform reactive Control Center built on `iced` (`tiny-skia` CPU 2D renderer).
 //!
-//! Architectural guarantees:
-//! - Runs strictly on GLib's blocking `GMainLoop` (`0.0%` idle CPU, `0%` idle GPU).
-//! - Opens immediately **without** a connected phone so all settings & presets can be configured offline.
-//! - Subscribes to `adb host:track-devices` via `async_channel` for instant USB/Wi-Fi plug-in updates.
-//! - Cleanly tears down any spawned system `scrcpy` process & Native DeX session on Disconnect or window close.
+//! Guarantees:
+//! - Identical native look & behavior on Linux (Debian, Ubuntu 22.04/24.04+) and Windows `x86_64`.
+//! - **0.0% idle CPU & 0% idle GPU spin**: purely event-driven (`ControlFlow::Wait`), zero timers,
+//!   zero continuous redraws.
+//! - **Offline-first startup (< 500ms)**: opens immediately without a connected phone; all settings
+//!   and presets are fully editable offline and auto-saved.
+//! - **Zero UI freezes on mode switch**: every ADB & `scrcpy` action runs asynchronously inside
+//!   [`SessionActorHandle`] on Tokio worker threads — ZERO blocking I/O on the UI thread.
 
 use dex_core::{
-    build_scrcpy_invocation, current_rss_mb, AppConfig, AudioCodec, DisplayMode, KeyboardMode,
-    MouseMode, ScrcpyDisplayTarget, ScrcpyVersion, ShortcutMod, VideoCodec, RESOLUTION_PRESETS,
+    build_scrcpy_invocation, current_rss_mb, AppConfig, AudioCodec, ControllerState, DisplayMode,
+    HostMonitorInfo, KeyboardMode, MouseMode, ScrcpyDisplayTarget, ShortcutMod, VideoCodec,
+    RESOLUTION_PRESETS,
 };
 use dex_transport::{
-    detect_adb_binary, detect_scrcpy_binary, format_tool_status, probe_scrcpy_version, AdbClient,
-    AdbDevice, LogLevel, ScrcpyToolInfo, SessionEventMsg, SessionSupervisor,
+    format_tool_status, probe_scrcpy_version, resolve_adb, resolve_scrcpy, AdbClient, AdbDevice,
+    LogLevel, ScrcpyToolInfo, SessionActorHandle, SessionCommand, SessionEventMsg, ToolSource,
 };
-use gtk4::glib;
-use gtk4::prelude::*;
-use libadwaita as adw;
-use libadwaita::prelude::*;
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use iced::futures::StreamExt;
+use iced::widget::{
+    button, column, container, horizontal_rule, pick_list, row, scrollable, text, text_input,
+    toggler, Space,
+};
+use iced::{
+    Alignment, Background, Border, Color, Element, Length, Padding, Subscription, Task, Theme,
+};
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-const APP_ID: &str = "io.github.abdullah_alabduly.DxManager";
 const FPS_OPTIONS: &[u32] = &[30, 60, 120];
 const BITRATE_OPTIONS: &[&str] = &["4M", "6M", "8M", "10M", "12M", "16M", "24M", "32M"];
+const MAX_LOG_LINES: usize = 500;
 
-enum UiEvent {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Connect,
+    Display,
+    Input,
+}
+
+#[derive(Debug, Clone)]
+enum BackendEvent {
     DevicesUpdated(Vec<AdbDevice>),
     Session(SessionEventMsg),
-    ToolProbed {
+    ToolsProbed {
         scrcpy: Result<ScrcpyToolInfo, String>,
-        adb_path: Option<std::path::PathBuf>,
+        adb_path: Option<(PathBuf, ToolSource)>,
     },
-    Toast {
-        message: String,
-    },
+    Notice(String),
     WirelessIpDetected {
         ip: String,
         port: u16,
     },
 }
 
-struct SharedState {
-    config: RefCell<AppConfig>,
-    devices: RefCell<Vec<AdbDevice>>,
-    selected_serial: RefCell<Option<String>>,
-    scrcpy_version: RefCell<Option<ScrcpyVersion>>,
-    is_running: Cell<bool>,
-    suppress_sync: Cell<bool>,
+#[derive(Debug, Clone)]
+enum Message {
+    Backend(BackendEvent),
+    SelectTab(ActiveTab),
+    SelectDevice(String),
+    ConnectPressed,
+    DisconnectPressed,
+    ApplyAndRestartPressed,
+    // Presets
+    SelectPreset(String),
+    PresetNameChanged(String),
+    SavePresetPressed,
+    DeletePresetPressed,
+    // Wireless
+    ToggleWirelessPanel,
+    WirelessEndpointChanged(String),
+    WirelessConnectPressed,
+    EnableTcpipPressed,
+    PairEndpointChanged(String),
+    PairCodeChanged(String),
+    PairPressed,
+    // Display & Media
+    SelectMode(DisplayMode),
+    ToggleAutoResolution(bool),
+    SelectResolutionPreset(String),
+    WidthChanged(String),
+    HeightChanged(String),
+    DpiChanged(String),
+    SelectFps(u32),
+    SelectBitrate(String),
+    SelectVideoCodec(VideoCodec),
+    ToggleAudio(bool),
+    SelectAudioCodec(AudioCodec),
+    ToggleKeepBluetooth(bool),
+    ToggleScreenOff(bool),
+    ToggleStayAwake(bool),
+    ToggleFullscreen(bool),
+    ToggleBorderless(bool),
+    ToggleAlwaysOnTop(bool),
+    StartAppChanged(String),
+    ToggleForceStopApp(bool),
+    // Input & System
+    SelectMouseMode(MouseMode),
+    ToggleAuthenticMouseBind(bool),
+    SelectKeyboardMode(KeyboardMode),
+    ToggleClipboardSync(bool),
+    SelectShortcutMod(ShortcutMod),
+    CustomScrcpyPathChanged(String),
+    CustomAdbPathChanged(String),
+    WindowTitleChanged(String),
+    ExtraArgsChanged(String),
+    ReprobeToolsPressed,
+    PreviewCommandPressed,
+    ResetDefaultsPressed,
+    // Diagnostics
+    ToggleLogsDrawer,
+    ClearLogsPressed,
+    RefreshMemoryPressed,
+    WindowCloseRequested(iced::window::Id),
+}
+
+struct ControlCenter {
+    config: AppConfig,
+    monitor: HostMonitorInfo,
+    tab: ActiveTab,
+    devices: Vec<AdbDevice>,
+    selected_serial: Option<String>,
+    controller_state: ControllerState,
+    scrcpy_info: Option<ScrcpyToolInfo>,
+    scrcpy_error: Option<String>,
+    adb_info: Option<(PathBuf, ToolSource)>,
+    // Editable text fields synced with config
+    preset_name_input: String,
+    width_input: String,
+    height_input: String,
+    dpi_input: String,
+    wireless_endpoint_input: String,
+    pair_endpoint_input: String,
+    pair_code_input: String,
+    show_wireless: bool,
+    // Diagnostics & feedback
+    show_logs: bool,
+    logs: VecDeque<String>,
+    notice: Option<String>,
+    rss_mb: f32,
+    // Async runtime bridge
     rt: Arc<tokio::runtime::Runtime>,
-    supervisor: Arc<SessionSupervisor>,
-    ui_tx: async_channel::Sender<UiEvent>,
+    actor: SessionActorHandle,
+    event_tx: async_channel::Sender<BackendEvent>,
+    event_rx: async_channel::Receiver<BackendEvent>,
 }
 
-impl SharedState {
-    fn adb_client(&self) -> AdbClient {
-        let custom = self.config.borrow().paths.adb_path.clone();
-        AdbClient::default().with_custom_adb_path(Some(custom))
-    }
-
-    fn persist_config(&self) {
-        if self.suppress_sync.get() {
-            return;
-        }
-        if let Err(e) = self.config.borrow().save_default() {
-            let _ = self.ui_tx.try_send(UiEvent::Session(SessionEventMsg::Log {
-                level: LogLevel::Warn,
-                message: format!("[config] Failed to save config: {e}"),
-            }));
-        }
-    }
-
-    fn selected_device(&self) -> Option<AdbDevice> {
-        let devices = self.devices.borrow();
-        let wanted = self.selected_serial.borrow();
-        if let Some(serial) = wanted.as_deref() {
-            if let Some(found) = devices.iter().find(|d| d.serial == serial) {
-                return Some(found.clone());
-            }
-        }
-        devices
-            .iter()
-            .find(|d| d.is_authorized())
-            .or_else(|| devices.first())
-            .cloned()
-    }
-}
-
-/// Launch the native GTK4 + Libadwaita Control Center (blocking on the main thread).
-pub fn run_control_center(initial_config: AppConfig) -> i32 {
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("dxm-async")
-            .enable_all()
-            .build()
-            .expect("failed to initialize tokio runtime"),
-    );
-
-    let app = adw::Application::builder().application_id(APP_ID).build();
-
-    let cfg_cell = Rc::new(RefCell::new(Some(initial_config)));
-    let rt_for_activate = Arc::clone(&rt);
-
-    app.connect_activate(move |app| {
-        if let Some(existing) = app.active_window() {
-            existing.present();
-            return;
-        }
-        let cfg = cfg_cell
-            .borrow_mut()
-            .take()
-            .unwrap_or_else(AppConfig::load_default);
-        build_main_window(app, cfg, Arc::clone(&rt_for_activate));
-    });
-
-    // Pass empty argv so GTK doesn't reject our own CLI flags.
-    let exit_code = app.run_with_args::<&str>(&[]);
-    exit_code.into()
-}
-
-fn build_main_window(
-    app: &adw::Application,
-    initial_config: AppConfig,
-    rt: Arc<tokio::runtime::Runtime>,
-) {
-    let (ui_tx, ui_rx) = async_channel::unbounded::<UiEvent>();
-    let supervisor = Arc::new(SessionSupervisor::new());
-
-    let state = Rc::new(SharedState {
-        config: RefCell::new(initial_config),
-        devices: RefCell::new(Vec::new()),
-        selected_serial: RefCell::new(None),
-        scrcpy_version: RefCell::new(None),
-        is_running: Cell::new(false),
-        suppress_sync: Cell::new(false),
-        rt: Arc::clone(&rt),
-        supervisor: Arc::clone(&supervisor),
-        ui_tx: ui_tx.clone(),
-    });
-
-    // Start persistent event-driven ADB `host:track-devices` watcher (ZERO polling!).
-    {
-        let (dev_tx, dev_rx) = async_channel::unbounded::<Vec<AdbDevice>>();
-        let adb = state.adb_client();
-        let ui_tx_dev = ui_tx.clone();
-        rt.spawn(async move {
-            adb.spawn_device_tracker(dev_tx);
-            while let Ok(devs) = dev_rx.recv().await {
-                if ui_tx_dev.send(UiEvent::DevicesUpdated(devs)).await.is_err() {
-                    break;
-                }
-            }
-        });
-    }
-
-    // Initial asynchronous tool detection (`scrcpy --version` and `adb`).
-    trigger_tool_probe(&state);
-
-    // ── Window & Layout Shell ────────────────────────────────────────────────
-    let toast_overlay = adw::ToastOverlay::new();
-    let toolbar_view = adw::ToolbarView::new();
-    let header = adw::HeaderBar::new();
-
-    let stack = adw::ViewStack::new();
-    let switcher = adw::ViewSwitcher::builder()
-        .stack(&stack)
-        .policy(adw::ViewSwitcherPolicy::Wide)
-        .build();
-    header.set_title_widget(Some(&switcher));
-
-    let status_banner = adw::Banner::builder()
-        .title("Ready — configure settings freely, then connect your phone")
-        .revealed(false)
-        .build();
-
-    toolbar_view.add_top_bar(&header);
-
-    // ── Page 1: Connect & Devices ────────────────────────────────────────────
-    let connect_page = adw::PreferencesPage::new();
-
-    // Live Device Group
-    let device_group = adw::PreferencesGroup::builder()
-        .title("Connected Devices")
-        .description(
-            "Live USB & Wi-Fi detection via event-driven ADB track-devices (0% idle polling)",
-        )
-        .build();
-
-    let device_combo = adw::ComboRow::builder()
-        .title("Target Android Device")
-        .subtitle("No device connected — plug in your Samsung phone or connect via Wi-Fi below")
-        .sensitive(false)
-        .build();
-    device_group.add(&device_combo);
-
-    // Primary Connect / Disconnect action row
-    let action_box = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Horizontal)
-        .spacing(12)
-        .margin_top(12)
-        .margin_bottom(6)
-        .halign(gtk4::Align::Fill)
-        .homogeneous(true)
-        .build();
-
-    let connect_btn = gtk4::Button::builder()
-        .label("Connect / Launch Desktop")
-        .css_classes(["suggested-action", "pill"])
-        .sensitive(false)
-        .build();
-    let disconnect_btn = gtk4::Button::builder()
-        .label("Disconnect")
-        .css_classes(["destructive-action", "pill"])
-        .sensitive(false)
-        .build();
-    action_box.append(&connect_btn);
-    action_box.append(&disconnect_btn);
-    device_group.add(&action_box);
-
-    let session_status_label = gtk4::Label::builder()
-        .label("Status: Idle (Offline-ready)")
-        .xalign(0.0)
-        .margin_top(4)
-        .css_classes(["dim-label", "caption"])
-        .build();
-    device_group.add(&session_status_label);
-    connect_page.add(&device_group);
-
-    // Presets Group
-    let presets_group = adw::PreferencesGroup::builder()
-        .title("Profiles & Presets")
-        .description("Switch quickly between saved DeX / Desktop Mode configurations")
-        .build();
-
-    let preset_combo = adw::ComboRow::builder().title("Active Profile").build();
-    presets_group.add(&preset_combo);
-
-    let preset_name_entry = adw::EntryRow::builder()
-        .title("Save Current Settings As Profile Name")
-        .build();
-    let save_preset_btn = gtk4::Button::builder()
-        .label("Save")
-        .valign(gtk4::Align::Center)
-        .css_classes(["flat"])
-        .build();
-    let delete_preset_btn = gtk4::Button::builder()
-        .label("Delete Active")
-        .valign(gtk4::Align::Center)
-        .css_classes(["flat"])
-        .build();
-    preset_name_entry.add_suffix(&save_preset_btn);
-    preset_name_entry.add_suffix(&delete_preset_btn);
-    presets_group.add(&preset_name_entry);
-    connect_page.add(&presets_group);
-
-    // Wireless ADB Group
-    let wireless_group = adw::PreferencesGroup::builder()
-        .title("Wireless ADB (Wi-Fi DeX)")
-        .description("Enable TCP/IP over USB or pair directly with Android 11+ Wireless Debugging")
-        .build();
-
-    let wireless_expander = adw::ExpanderRow::builder()
-        .title("Wireless Connection & Pairing")
-        .subtitle("Connect over local Wi-Fi without keeping a USB cable attached")
-        .build();
-
-    let wireless_host_row = adw::EntryRow::builder()
-        .title("Phone IP:Port (e.g. 192.168.1.50:5555)")
-        .build();
-    {
-        let cfg = state.config.borrow();
-        if !cfg.connection.wireless_host.is_empty() {
-            wireless_host_row.set_text(&format!(
-                "{}:{}",
-                cfg.connection.wireless_host, cfg.connection.wireless_port
-            ));
-        }
-    }
-    let wifi_connect_btn = gtk4::Button::builder()
-        .label("Connect")
-        .valign(gtk4::Align::Center)
-        .css_classes(["suggested-action"])
-        .build();
-    wireless_host_row.add_suffix(&wifi_connect_btn);
-    wireless_expander.add_row(&wireless_host_row);
-
-    let tcpip_row = adw::ActionRow::builder()
-        .title("Enable Wi-Fi Mode on USB Phone")
-        .subtitle("Runs `adb tcpip 5555` and auto-detects the phone's Wi-Fi IP")
-        .build();
-    let tcpip_btn = gtk4::Button::builder()
-        .label("Enable TCP/IP")
-        .valign(gtk4::Align::Center)
-        .build();
-    tcpip_row.add_suffix(&tcpip_btn);
-    wireless_expander.add_row(&tcpip_row);
-
-    let pair_endpoint_row = adw::EntryRow::builder()
-        .title("Pairing IP:Port (from Wireless Debugging)")
-        .build();
-    let pair_code_row = adw::EntryRow::builder()
-        .title("6-Digit Pairing Code")
-        .build();
-    let pair_btn = gtk4::Button::builder()
-        .label("Pair")
-        .valign(gtk4::Align::Center)
-        .build();
-    pair_code_row.add_suffix(&pair_btn);
-    wireless_expander.add_row(&pair_endpoint_row);
-    wireless_expander.add_row(&pair_code_row);
-
-    wireless_group.add(&wireless_expander);
-    connect_page.add(&wireless_group);
-
-    // ── Page 2: Display & Media ──────────────────────────────────────────────
-    let display_page = adw::PreferencesPage::new();
-
-    let mode_group = adw::PreferencesGroup::builder()
-        .title("Display & Desktop Mode")
-        .description("Choose Samsung Native DeX or Android Virtual Display resolution & DPI")
-        .build();
-
-    let mode_labels: Vec<&str> = DisplayMode::ALL.iter().map(|m| m.label()).collect();
-    let mode_combo = adw::ComboRow::builder()
-        .title("Session Mode")
-        .model(&gtk4::StringList::new(&mode_labels))
-        .build();
-    mode_group.add(&mode_combo);
-
-    let mut res_labels: Vec<&str> = RESOLUTION_PRESETS.iter().map(|r| r.name).collect();
-    res_labels.push("Custom Resolution");
-    let res_preset_combo = adw::ComboRow::builder()
-        .title("Resolution Preset")
-        .model(&gtk4::StringList::new(&res_labels))
-        .build();
-    mode_group.add(&res_preset_combo);
-
-    let width_spin = adw::SpinRow::with_range(640.0, 3840.0, 16.0);
-    width_spin.set_title("Width (px)");
-    mode_group.add(&width_spin);
-
-    let height_spin = adw::SpinRow::with_range(480.0, 2160.0, 16.0);
-    height_spin.set_title("Height (px)");
-    mode_group.add(&height_spin);
-
-    let dpi_spin = adw::SpinRow::with_range(120.0, 480.0, 10.0);
-    dpi_spin.set_title("Display Density (DPI)");
-    dpi_spin.set_subtitle("Lower DPI = more desktop workspace; 150–180 recommended for 1080p");
-    mode_group.add(&dpi_spin);
-
-    display_page.add(&mode_group);
-
-    // Performance & Media Group
-    let media_group = adw::PreferencesGroup::builder()
-        .title("Video & Audio")
-        .description("Streamed directly via your system scrcpy with hardware decoding")
-        .build();
-
-    let fps_labels: Vec<String> = FPS_OPTIONS.iter().map(|f| format!("{f} FPS")).collect();
-    let fps_refs: Vec<&str> = fps_labels.iter().map(String::as_str).collect();
-    let fps_combo = adw::ComboRow::builder()
-        .title("Maximum Frame Rate")
-        .subtitle("120 FPS keeps phone display on automatically to prevent Samsung throttling")
-        .model(&gtk4::StringList::new(&fps_refs))
-        .build();
-    media_group.add(&fps_combo);
-
-    let bitrate_combo = adw::ComboRow::builder()
-        .title("Video Bitrate")
-        .model(&gtk4::StringList::new(BITRATE_OPTIONS))
-        .build();
-    media_group.add(&bitrate_combo);
-
-    let vcodec_labels: Vec<&str> = VideoCodec::ALL.iter().map(|c| c.label()).collect();
-    let vcodec_combo = adw::ComboRow::builder()
-        .title("Video Codec")
-        .model(&gtk4::StringList::new(&vcodec_labels))
-        .build();
-    media_group.add(&vcodec_combo);
-
-    let audio_switch = adw::SwitchRow::builder()
-        .title("Forward Device Audio")
-        .subtitle("Route phone & DeX audio to Linux speakers/headphones via scrcpy")
-        .build();
-    media_group.add(&audio_switch);
-
-    let acodec_labels: Vec<&str> = AudioCodec::ALL.iter().map(|c| c.label()).collect();
-    let acodec_combo = adw::ComboRow::builder()
-        .title("Audio Codec")
-        .model(&gtk4::StringList::new(&acodec_labels))
-        .build();
-    media_group.add(&acodec_combo);
-
-    let keep_bt_switch = adw::SwitchRow::builder()
-        .title("Keep Bluetooth Audio on Phone")
-        .subtitle("Preserve Bluetooth headset routing during Samsung Native DeX sessions")
-        .build();
-    media_group.add(&keep_bt_switch);
-
-    display_page.add(&media_group);
-
-    // Window & Power Group
-    let window_group = adw::PreferencesGroup::builder()
-        .title("Window & Phone Power")
-        .build();
-
-    let screen_off_switch = adw::SwitchRow::builder()
-        .title("Turn Phone Screen Off")
-        .subtitle("Saves battery & OLED burn-in (`--turn-screen-off --no-power-on`)")
-        .build();
-    window_group.add(&screen_off_switch);
-
-    let stay_awake_switch = adw::SwitchRow::builder()
-        .title("Keep Phone Awake")
-        .subtitle("Prevents sleep while plugged in (`--stay-awake` / `--keep-active`)")
-        .build();
-    window_group.add(&stay_awake_switch);
-
-    let fullscreen_switch = adw::SwitchRow::builder().title("Start Fullscreen").build();
-    window_group.add(&fullscreen_switch);
-
-    let borderless_switch = adw::SwitchRow::builder().title("Borderless Window").build();
-    window_group.add(&borderless_switch);
-
-    let on_top_switch = adw::SwitchRow::builder().title("Always on Top").build();
-    window_group.add(&on_top_switch);
-
-    let start_app_entry = adw::EntryRow::builder()
-        .title("Optional Start App Package (e.g. com.android.chrome)")
-        .build();
-    window_group.add(&start_app_entry);
-
-    let force_stop_switch = adw::SwitchRow::builder()
-        .title("Force-Stop Start App Before Launch")
-        .subtitle("Prefixes `--start-app=+package` so the app opens cleanly on the virtual display")
-        .build();
-    window_group.add(&force_stop_switch);
-
-    display_page.add(&window_group);
-
-    // ── Page 3: Input & System ───────────────────────────────────────────────
-    let input_page = adw::PreferencesPage::new();
-
-    let input_group = adw::PreferencesGroup::builder()
-        .title("Mouse, Keyboard & Clipboard")
-        .description("Full Arabic & English layout support via UHID (physical) or SDK (host IME)")
-        .build();
-
-    let mouse_labels: Vec<&str> = MouseMode::ALL.iter().map(|m| m.label()).collect();
-    let mouse_combo = adw::ComboRow::builder()
-        .title("Mouse Mode")
-        .model(&gtk4::StringList::new(&mouse_labels))
-        .build();
-    input_group.add(&mouse_combo);
-
-    let kb_labels: Vec<&str> = KeyboardMode::ALL.iter().map(|k| k.label()).collect();
-    let kb_combo = adw::ComboRow::builder()
-        .title("Keyboard Mode")
-        .subtitle("Use UHID for phone Arabic/English switching or SDK for Linux host IME")
-        .model(&gtk4::StringList::new(&kb_labels))
-        .build();
-    input_group.add(&kb_combo);
-
-    let clipboard_switch = adw::SwitchRow::builder()
-        .title("Automatic Clipboard Sync")
-        .subtitle("Sync copy/paste seamlessly between Linux and Android")
-        .build();
-    input_group.add(&clipboard_switch);
-
-    let mod_labels: Vec<&str> = ShortcutMod::ALL.iter().map(|s| s.label()).collect();
-    let shortcut_combo = adw::ComboRow::builder()
-        .title("scrcpy Shortcut Modifier")
-        .model(&gtk4::StringList::new(&mod_labels))
-        .build();
-    input_group.add(&shortcut_combo);
-
-    input_page.add(&input_group);
-
-    let system_group = adw::PreferencesGroup::builder()
-        .title("System Binaries & Advanced Options")
-        .description(
-            "Uses your system-installed scrcpy & adb for whisper-quiet, zero-bloat performance",
-        )
-        .build();
-
-    let scrcpy_status_row = adw::ActionRow::builder()
-        .title("Detected scrcpy")
-        .subtitle("Probing system PATH...")
-        .build();
-    let reprobe_btn = gtk4::Button::builder()
-        .label("Re-detect")
-        .valign(gtk4::Align::Center)
-        .build();
-    scrcpy_status_row.add_suffix(&reprobe_btn);
-    system_group.add(&scrcpy_status_row);
-
-    let adb_status_row = adw::ActionRow::builder()
-        .title("Detected adb")
-        .subtitle("Probing system PATH...")
-        .build();
-    system_group.add(&adb_status_row);
-
-    let custom_scrcpy_row = adw::EntryRow::builder()
-        .title("Custom scrcpy Binary Path (blank = auto-detect)")
-        .build();
-    system_group.add(&custom_scrcpy_row);
-
-    let custom_adb_row = adw::EntryRow::builder()
-        .title("Custom adb Binary Path (blank = auto-detect)")
-        .build();
-    system_group.add(&custom_adb_row);
-
-    let window_title_row = adw::EntryRow::builder()
-        .title("Window Title Prefix")
-        .build();
-    system_group.add(&window_title_row);
-
-    let extra_args_row = adw::EntryRow::builder()
-        .title("Extra scrcpy Arguments (optional)")
-        .build();
-    system_group.add(&extra_args_row);
-
-    let tools_btn_box = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Horizontal)
-        .spacing(12)
-        .margin_top(12)
-        .halign(gtk4::Align::End)
-        .build();
-    let preview_cmd_btn = gtk4::Button::builder()
-        .label("Preview scrcpy Command")
-        .build();
-    let reset_defaults_btn = gtk4::Button::builder()
-        .label("Reset Defaults")
-        .css_classes(["destructive-action"])
-        .build();
-    tools_btn_box.append(&preview_cmd_btn);
-    tools_btn_box.append(&reset_defaults_btn);
-    system_group.add(&tools_btn_box);
-
-    input_page.add(&system_group);
-
-    // Register pages in ViewStack
-    let p1 = stack.add_titled(&connect_page, Some("connect"), "Connect");
-    p1.set_icon_name(Some("phone-symbolic"));
-    let p2 = stack.add_titled(&display_page, Some("display"), "Display & Media");
-    p2.set_icon_name(Some("video-display-symbolic"));
-    let p3 = stack.add_titled(&input_page, Some("input"), "Input & System");
-    p3.set_icon_name(Some("input-keyboard-symbolic"));
-
-    // ── Expandable Diagnostics & Logs Drawer ─────────────────────────────────
-    let logs_expander = gtk4::Expander::builder()
-        .label("Diagnostics & Live Logs")
-        .margin_start(12)
-        .margin_end(12)
-        .margin_top(6)
-        .margin_bottom(8)
-        .build();
-
-    let logs_box = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(6)
-        .margin_top(6)
-        .build();
-
-    let logs_toolbar = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Horizontal)
-        .spacing(8)
-        .build();
-    let rss_label = gtk4::Label::builder()
-        .label(format!("Controller RAM: {:.1} MB RSS", current_rss_mb()))
-        .hexpand(true)
-        .xalign(0.0)
-        .css_classes(["dim-label", "caption"])
-        .build();
-    let refresh_rss_btn = gtk4::Button::builder()
-        .label("Refresh RAM")
-        .css_classes(["flat"])
-        .build();
-    let copy_logs_btn = gtk4::Button::builder()
-        .label("Copy Logs")
-        .css_classes(["flat"])
-        .build();
-    let clear_logs_btn = gtk4::Button::builder()
-        .label("Clear")
-        .css_classes(["flat"])
-        .build();
-    logs_toolbar.append(&rss_label);
-    logs_toolbar.append(&refresh_rss_btn);
-    logs_toolbar.append(&copy_logs_btn);
-    logs_toolbar.append(&clear_logs_btn);
-
-    let log_buffer = gtk4::TextBuffer::new(None);
-    let log_view = gtk4::TextView::builder()
-        .buffer(&log_buffer)
-        .editable(false)
-        .monospace(true)
-        .wrap_mode(gtk4::WrapMode::WordChar)
-        .top_margin(6)
-        .bottom_margin(6)
-        .left_margin(8)
-        .right_margin(8)
-        .build();
-    let log_scroll = gtk4::ScrolledWindow::builder()
-        .child(&log_view)
-        .min_content_height(150)
-        .max_content_height(220)
-        .vexpand(false)
-        .build();
-
-    logs_box.append(&logs_toolbar);
-    logs_box.append(&log_scroll);
-    logs_expander.set_child(Some(&logs_box));
-
-    let main_vbox = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .build();
-    main_vbox.append(&status_banner);
-    stack.set_vexpand(true);
-    main_vbox.append(&stack);
-    main_vbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-    main_vbox.append(&logs_expander);
-
-    toolbar_view.set_content(Some(&main_vbox));
-    toast_overlay.set_child(Some(&toolbar_view));
-
-    let window = adw::ApplicationWindow::builder()
-        .application(app)
-        .title("DX Manager — Linux Control Center")
-        .default_width(860)
-        .default_height(700)
-        .content(&toast_overlay)
-        .build();
-
-    // ── Helper: Populate UI widgets from `state.config` ──────────────────────
-    let sync_widgets_from_config = {
-        let state = Rc::clone(&state);
-        let preset_combo = preset_combo.clone();
-        let mode_combo = mode_combo.clone();
-        let res_preset_combo = res_preset_combo.clone();
-        let width_spin = width_spin.clone();
-        let height_spin = height_spin.clone();
-        let dpi_spin = dpi_spin.clone();
-        let fps_combo = fps_combo.clone();
-        let bitrate_combo = bitrate_combo.clone();
-        let vcodec_combo = vcodec_combo.clone();
-        let audio_switch = audio_switch.clone();
-        let acodec_combo = acodec_combo.clone();
-        let keep_bt_switch = keep_bt_switch.clone();
-        let screen_off_switch = screen_off_switch.clone();
-        let stay_awake_switch = stay_awake_switch.clone();
-        let fullscreen_switch = fullscreen_switch.clone();
-        let borderless_switch = borderless_switch.clone();
-        let on_top_switch = on_top_switch.clone();
-        let start_app_entry = start_app_entry.clone();
-        let force_stop_switch = force_stop_switch.clone();
-        let mouse_combo = mouse_combo.clone();
-        let kb_combo = kb_combo.clone();
-        let clipboard_switch = clipboard_switch.clone();
-        let shortcut_combo = shortcut_combo.clone();
-        let custom_scrcpy_row = custom_scrcpy_row.clone();
-        let custom_adb_row = custom_adb_row.clone();
-        let window_title_row = window_title_row.clone();
-        let extra_args_row = extra_args_row.clone();
-
-        Rc::new(move || {
-            state.suppress_sync.set(true);
-            let cfg = state.config.borrow().clone();
-
-            let preset_names: Vec<&str> = cfg.presets.iter().map(|p| p.name.as_str()).collect();
-            preset_combo.set_model(Some(&gtk4::StringList::new(&preset_names)));
-            let active_idx = cfg
-                .presets
-                .iter()
-                .position(|p| p.name == cfg.active_preset)
-                .unwrap_or(0) as u32;
-            preset_combo.set_selected(active_idx);
-
-            let s = &cfg.session;
-            mode_combo.set_selected(s.mode.to_index());
-
-            let res_idx = RESOLUTION_PRESETS
-                .iter()
-                .position(|r| r.width == s.width && r.height == s.height)
-                .unwrap_or(RESOLUTION_PRESETS.len()) as u32;
-            res_preset_combo.set_selected(res_idx);
-
-            width_spin.set_value(s.width as f64);
-            height_spin.set_value(s.height as f64);
-            dpi_spin.set_value(s.dpi as f64);
-
-            let fps_idx = FPS_OPTIONS
-                .iter()
-                .position(|&f| f == s.max_fps)
-                .unwrap_or(1) as u32;
-            fps_combo.set_selected(fps_idx);
-
-            let br_idx = BITRATE_OPTIONS
-                .iter()
-                .position(|&b| b.eq_ignore_ascii_case(&s.bitrate))
-                .unwrap_or(2) as u32;
-            bitrate_combo.set_selected(br_idx);
-
-            vcodec_combo.set_selected(s.video_codec.to_index());
-            audio_switch.set_active(s.enable_audio);
-            acodec_combo.set_selected(s.audio_codec.to_index());
-            acodec_combo.set_sensitive(s.enable_audio);
-            keep_bt_switch.set_active(s.keep_bluetooth_audio);
-
-            screen_off_switch.set_active(s.turn_screen_off);
-            stay_awake_switch.set_active(s.stay_awake);
-            fullscreen_switch.set_active(s.fullscreen);
-            borderless_switch.set_active(s.borderless);
-            on_top_switch.set_active(s.always_on_top);
-            start_app_entry.set_text(&s.start_app);
-            force_stop_switch.set_active(s.force_stop_start_app);
-
-            mouse_combo.set_selected(s.mouse_mode.to_index());
-            kb_combo.set_selected(s.keyboard_mode.to_index());
-            clipboard_switch.set_active(s.clipboard_autosync);
-            shortcut_combo.set_selected(s.shortcut_mod.to_index());
-
-            custom_scrcpy_row.set_text(&cfg.paths.scrcpy_path);
-            custom_adb_row.set_text(&cfg.paths.adb_path);
-            window_title_row.set_text(&s.window_title);
-            extra_args_row.set_text(&s.extra_args);
-
-            state.suppress_sync.set(false);
-        })
-    };
-
-    sync_widgets_from_config();
-
-    // ── Wire Signal Handlers (Purely Event-Driven) ───────────────────────────
-
-    // Target device selection
-    {
-        let state = Rc::clone(&state);
-        let connect_btn = connect_btn.clone();
-        device_combo.connect_selected_notify(move |combo| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            let idx = combo.selected() as usize;
-            let devices = state.devices.borrow();
-            if let Some(dev) = devices.get(idx) {
-                *state.selected_serial.borrow_mut() = Some(dev.serial.clone());
-                state.config.borrow_mut().connection.last_serial = dev.serial.clone();
-                state.persist_config();
-                connect_btn.set_sensitive(dev.is_authorized() && !state.is_running.get());
-            }
-        });
-    }
-
-    // Preset selection
-    {
-        let state = Rc::clone(&state);
-        let sync_fn = Rc::clone(&sync_widgets_from_config);
-        preset_combo.connect_selected_notify(move |combo| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            let idx = combo.selected() as usize;
-            let name = state
-                .config
-                .borrow()
-                .presets
-                .get(idx)
-                .map(|p| p.name.clone());
-            if let Some(name) = name {
-                state.config.borrow_mut().apply_preset(&name);
-                state.persist_config();
-                sync_fn();
-            }
-        });
-    }
-
-    // Save custom preset
-    {
-        let state = Rc::clone(&state);
-        let entry = preset_name_entry.clone();
-        let sync_fn = Rc::clone(&sync_widgets_from_config);
-        save_preset_btn.connect_clicked(move |_| {
-            let name = entry.text().trim().to_string();
-            if name.is_empty() {
-                let _ = state.ui_tx.try_send(UiEvent::Toast {
-                    message: "Enter a profile name first".to_string(),
-                });
-                return;
-            }
-            state.config.borrow_mut().save_preset(name.clone());
-            state.persist_config();
-            entry.set_text("");
-            sync_fn();
-            let _ = state.ui_tx.try_send(UiEvent::Toast {
-                message: format!("Saved profile \"{name}\""),
-            });
-        });
-    }
-
-    // Delete active preset
-    {
-        let state = Rc::clone(&state);
-        let sync_fn = Rc::clone(&sync_widgets_from_config);
-        delete_preset_btn.connect_clicked(move |_| {
-            let active = state.config.borrow().active_preset.clone();
-            if state.config.borrow_mut().delete_preset(&active) {
-                state.persist_config();
-                sync_fn();
-                let _ = state.ui_tx.try_send(UiEvent::Toast {
-                    message: format!("Deleted profile \"{active}\""),
-                });
-            } else {
-                let _ = state.ui_tx.try_send(UiEvent::Toast {
-                    message: "At least one profile must remain".to_string(),
-                });
-            }
-        });
-    }
-
-    // Display Mode
-    {
-        let state = Rc::clone(&state);
-        mode_combo.connect_selected_notify(move |c| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.mode = DisplayMode::from_index(c.selected());
-            state.persist_config();
-        });
-    }
-
-    // Resolution Preset -> updates Width/Height/DPI spin rows
-    {
-        let state = Rc::clone(&state);
-        let width_spin = width_spin.clone();
-        let height_spin = height_spin.clone();
-        let dpi_spin = dpi_spin.clone();
-        res_preset_combo.connect_selected_notify(move |c| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            let idx = c.selected() as usize;
-            if let Some(preset) = RESOLUTION_PRESETS.get(idx) {
-                state.suppress_sync.set(true);
-                width_spin.set_value(preset.width as f64);
-                height_spin.set_value(preset.height as f64);
-                dpi_spin.set_value(preset.default_dpi as f64);
-                state.suppress_sync.set(false);
-                {
-                    let mut cfg = state.config.borrow_mut();
-                    cfg.session.width = preset.width;
-                    cfg.session.height = preset.height;
-                    cfg.session.dpi = preset.default_dpi;
-                }
-                state.persist_config();
-            }
-        });
-    }
-
-    // Width / Height / DPI spins
-    {
-        let state = Rc::clone(&state);
-        let res_preset_combo = res_preset_combo.clone();
-        width_spin.connect_value_notify(move |s| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            let w = s.value().round() as u32;
-            let h = state.config.borrow().session.height;
-            state.config.borrow_mut().session.width = w;
-            state.persist_config();
-            let idx = RESOLUTION_PRESETS
-                .iter()
-                .position(|r| r.width == w && r.height == h)
-                .unwrap_or(RESOLUTION_PRESETS.len()) as u32;
-            state.suppress_sync.set(true);
-            res_preset_combo.set_selected(idx);
-            state.suppress_sync.set(false);
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        let res_preset_combo = res_preset_combo.clone();
-        height_spin.connect_value_notify(move |s| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            let h = s.value().round() as u32;
-            let w = state.config.borrow().session.width;
-            state.config.borrow_mut().session.height = h;
-            state.persist_config();
-            let idx = RESOLUTION_PRESETS
-                .iter()
-                .position(|r| r.width == w && r.height == h)
-                .unwrap_or(RESOLUTION_PRESETS.len()) as u32;
-            state.suppress_sync.set(true);
-            res_preset_combo.set_selected(idx);
-            state.suppress_sync.set(false);
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        dpi_spin.connect_value_notify(move |s| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.dpi = s.value().round() as u32;
-            state.persist_config();
-        });
-    }
-
-    // FPS, Bitrate, Video Codec, Audio
-    {
-        let state = Rc::clone(&state);
-        fps_combo.connect_selected_notify(move |c| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            let fps = FPS_OPTIONS
-                .get(c.selected() as usize)
-                .copied()
-                .unwrap_or(60);
-            state.config.borrow_mut().session.max_fps = fps;
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        bitrate_combo.connect_selected_notify(move |c| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            let br = BITRATE_OPTIONS
-                .get(c.selected() as usize)
-                .copied()
-                .unwrap_or("8M");
-            state.config.borrow_mut().session.bitrate = br.to_string();
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        vcodec_combo.connect_selected_notify(move |c| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.video_codec = VideoCodec::from_index(c.selected());
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        let acodec_combo = acodec_combo.clone();
-        audio_switch.connect_active_notify(move |sw| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            let active = sw.is_active();
-            acodec_combo.set_sensitive(active);
-            state.config.borrow_mut().session.enable_audio = active;
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        acodec_combo.connect_selected_notify(move |c| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.audio_codec = AudioCodec::from_index(c.selected());
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        keep_bt_switch.connect_active_notify(move |sw| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.keep_bluetooth_audio = sw.is_active();
-            state.persist_config();
-        });
-    }
-
-    // Window & Power switches
-    {
-        let state = Rc::clone(&state);
-        screen_off_switch.connect_active_notify(move |sw| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.turn_screen_off = sw.is_active();
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        stay_awake_switch.connect_active_notify(move |sw| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.stay_awake = sw.is_active();
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        fullscreen_switch.connect_active_notify(move |sw| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.fullscreen = sw.is_active();
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        borderless_switch.connect_active_notify(move |sw| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.borderless = sw.is_active();
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        on_top_switch.connect_active_notify(move |sw| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.always_on_top = sw.is_active();
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        start_app_entry.connect_changed(move |e| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.start_app = e.text().trim().to_string();
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        force_stop_switch.connect_active_notify(move |sw| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.force_stop_start_app = sw.is_active();
-            state.persist_config();
-        });
-    }
-
-    // Input controls
-    {
-        let state = Rc::clone(&state);
-        mouse_combo.connect_selected_notify(move |c| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.mouse_mode = MouseMode::from_index(c.selected());
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        kb_combo.connect_selected_notify(move |c| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.keyboard_mode =
-                KeyboardMode::from_index(c.selected());
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        clipboard_switch.connect_active_notify(move |sw| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.clipboard_autosync = sw.is_active();
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        shortcut_combo.connect_selected_notify(move |c| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.shortcut_mod = ShortcutMod::from_index(c.selected());
-            state.persist_config();
-        });
-    }
-
-    // Custom paths & advanced rows
-    {
-        let state = Rc::clone(&state);
-        custom_scrcpy_row.connect_changed(move |e| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().paths.scrcpy_path = e.text().trim().to_string();
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        custom_adb_row.connect_changed(move |e| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().paths.adb_path = e.text().trim().to_string();
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        window_title_row.connect_changed(move |e| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.window_title = e.text().to_string();
-            state.persist_config();
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        extra_args_row.connect_changed(move |e| {
-            if state.suppress_sync.get() {
-                return;
-            }
-            state.config.borrow_mut().session.extra_args = e.text().to_string();
-            state.persist_config();
-        });
-    }
-
-    // Re-detect system tools
-    {
-        let state = Rc::clone(&state);
-        reprobe_btn.connect_clicked(move |_| {
-            trigger_tool_probe(&state);
-        });
-    }
-
-    // Preview generated scrcpy CLI command
-    {
-        let state = Rc::clone(&state);
-        let logs_expander = logs_expander.clone();
-        preview_cmd_btn.connect_clicked(move |_| {
-            let cfg = state.config.borrow().clone();
-            let ver = state.scrcpy_version.borrow().clone().unwrap_or_default();
-            let serial = state
-                .selected_device()
-                .map(|d| d.serial)
-                .unwrap_or_else(|| "<DEVICE_SERIAL>".to_string());
-            let label = state
-                .selected_device()
-                .map(|d| d.display_name())
-                .unwrap_or_else(|| "Galaxy".to_string());
-            let target = match cfg.session.mode {
-                DisplayMode::NativeDex => ScrcpyDisplayTarget::ExistingDisplay(2),
-                DisplayMode::VirtualDisplay | DisplayMode::SingleApp => {
-                    ScrcpyDisplayTarget::NewVirtualDisplay {
-                        width: cfg.session.width,
-                        height: cfg.session.height,
-                        dpi: cfg.session.dpi,
-                    }
-                }
-                DisplayMode::Mirror => ScrcpyDisplayTarget::PrimaryMirror,
-            };
-            logs_expander.set_expanded(true);
-            match build_scrcpy_invocation(&serial, &label, &cfg.session, &target, &ver) {
-                Ok(inv) => {
-                    let bin = detect_scrcpy_binary(Some(&cfg.paths.scrcpy_path))
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "scrcpy".to_string());
-                    let _ = state.ui_tx.try_send(UiEvent::Session(SessionEventMsg::Log {
-                        level: LogLevel::Info,
-                        message: format!("[preview] (scrcpy {ver}) {bin} {}", inv.args.join(" ")),
-                    }));
-                }
-                Err(e) => {
-                    let _ = state.ui_tx.try_send(UiEvent::Session(SessionEventMsg::Log {
-                        level: LogLevel::Error,
-                        message: format!("[preview] Invalid configuration: {e}"),
-                    }));
-                }
-            }
-        });
-    }
-
-    // Reset defaults
-    {
-        let state = Rc::clone(&state);
-        let sync_fn = Rc::clone(&sync_widgets_from_config);
-        reset_defaults_btn.connect_clicked(move |_| {
-            *state.config.borrow_mut() = AppConfig::default();
-            state.persist_config();
-            sync_fn();
-            trigger_tool_probe(&state);
-            let _ = state.ui_tx.try_send(UiEvent::Toast {
-                message: "Settings reset to defaults".to_string(),
-            });
-        });
-    }
-
-    // Connect / Launch Desktop button
-    {
-        let state = Rc::clone(&state);
-        let connect_btn_ref = connect_btn.clone();
-        let status_label = session_status_label.clone();
-        connect_btn.connect_clicked(move |_| {
-            let Some(dev) = state.selected_device() else {
-                let _ = state.ui_tx.try_send(UiEvent::Toast {
-                    message: "Connect an authorized Android device first".to_string(),
-                });
-                return;
-            };
-            if !dev.is_authorized() {
-                let _ = state.ui_tx.try_send(UiEvent::Toast {
-                    message: "Authorize USB debugging on your phone first".to_string(),
-                });
-                return;
-            }
-
-            let cfg = state.config.borrow().clone();
-            let adb = state.adb_client();
-            let supervisor = Arc::clone(&state.supervisor);
-            let ui_tx = state.ui_tx.clone();
-            let (sess_tx, sess_rx) = async_channel::unbounded::<SessionEventMsg>();
-
-            connect_btn_ref.set_sensitive(false);
-            status_label.set_label(&format!(
-                "Status: Launching session on {}...",
-                dev.display_name()
-            ));
-
-            let ui_tx_fwd = ui_tx.clone();
-            state.rt.spawn(async move {
+impl ControlCenter {
+    fn new(initial_config: AppConfig) -> (Self, Task<Message>) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("dxm-async")
+                .enable_all()
+                .build()
+                .expect("failed to initialize tokio runtime"),
+        );
+
+        let monitor = HostMonitorInfo::detect_primary();
+        let (event_tx, event_rx) = async_channel::unbounded::<BackendEvent>();
+
+        // Spawn background Session Actor (handles Connect, SwitchMode, Disconnect with ZERO UI blocking).
+        let (sess_tx, sess_rx) = async_channel::unbounded::<SessionEventMsg>();
+        let actor = {
+            let _guard = rt.enter();
+            SessionActorHandle::spawn(sess_tx)
+        };
+
+        // Forward session actor events -> UI channel.
+        {
+            let tx = event_tx.clone();
+            rt.spawn(async move {
                 while let Ok(ev) = sess_rx.recv().await {
-                    if ui_tx_fwd.send(UiEvent::Session(ev)).await.is_err() {
+                    if tx.send(BackendEvent::Session(ev)).await.is_err() {
                         break;
                     }
                 }
             });
+        }
 
-            let scrcpy_custom = if cfg.paths.scrcpy_path.trim().is_empty() {
-                None
-            } else {
-                Some(cfg.paths.scrcpy_path.clone())
-            };
-            let adb_custom = if cfg.paths.adb_path.trim().is_empty() {
-                None
-            } else {
-                Some(cfg.paths.adb_path.clone())
-            };
-            let dev_label = dev.display_name();
-            let serial = dev.serial.clone();
-            state.rt.spawn(async move {
-                if let Err(e) = supervisor
-                    .start(
-                        adb,
-                        serial,
-                        dev_label,
-                        cfg.session,
-                        scrcpy_custom,
-                        adb_custom,
-                        sess_tx.clone(),
-                    )
-                    .await
+        // Start persistent event-driven ADB `host:track-devices` watcher (ZERO polling, non-blocking).
+        {
+            let (dev_tx, dev_rx) = async_channel::unbounded::<Vec<AdbDevice>>();
+            let adb = AdbClient::default()
+                .with_custom_adb_path(Some(initial_config.paths.adb_path.clone()));
+            let tx = event_tx.clone();
+            rt.spawn(async move {
+                adb.spawn_device_tracker(dev_tx);
+                while let Ok(devs) = dev_rx.recv().await {
+                    if tx.send(BackendEvent::DevicesUpdated(devs)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let wireless_endpoint_input = if initial_config.connection.wireless_host.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{}:{}",
+                initial_config.connection.wireless_host, initial_config.connection.wireless_port
+            )
+        };
+
+        let mut app = Self {
+            width_input: initial_config.session.width.to_string(),
+            height_input: initial_config.session.height.to_string(),
+            dpi_input: initial_config.session.dpi.to_string(),
+            wireless_endpoint_input,
+            config: initial_config,
+            monitor,
+            tab: ActiveTab::Connect,
+            devices: Vec::new(),
+            selected_serial: None,
+            controller_state: ControllerState::Disconnected,
+            scrcpy_info: None,
+            scrcpy_error: None,
+            adb_info: None,
+            preset_name_input: String::new(),
+            pair_endpoint_input: String::new(),
+            pair_code_input: String::new(),
+            show_wireless: false,
+            show_logs: false,
+            logs: VecDeque::with_capacity(MAX_LOG_LINES),
+            notice: None,
+            rss_mb: current_rss_mb(),
+            rt,
+            actor,
+            event_tx,
+            event_rx,
+        };
+
+        app.push_log(
+            LogLevel::Info,
+            format!(
+                "[startup] DX Manager v{} ready offline | Host Monitor: {} | Log: {}",
+                env!("CARGO_PKG_VERSION"),
+                app.monitor.label(),
+                AppConfig::log_file_path().display()
+            ),
+        );
+        app.spawn_tool_probe();
+
+        (app, Task::none())
+    }
+
+    fn adb_client(&self) -> AdbClient {
+        AdbClient::default().with_custom_adb_path(Some(self.config.paths.adb_path.clone()))
+    }
+
+    fn persist_config(&mut self) {
+        if let Err(e) = self.config.save_default() {
+            self.push_log(
+                LogLevel::Warn,
+                format!("[config] Failed to save config: {e}"),
+            );
+        }
+    }
+
+    fn push_log(&mut self, level: LogLevel, line: impl Into<String>) {
+        if self.logs.len() >= MAX_LOG_LINES {
+            self.logs.pop_front();
+        }
+        self.logs
+            .push_back(format!("[{}] {}", level.tag(), line.into()));
+    }
+
+    fn selected_device(&self) -> Option<&AdbDevice> {
+        if let Some(serial) = self.selected_serial.as_deref() {
+            if let Some(dev) = self.devices.iter().find(|d| d.serial == serial) {
+                return Some(dev);
+            }
+        }
+        self.devices
+            .iter()
+            .find(|d| d.is_authorized())
+            .or_else(|| self.devices.first())
+    }
+
+    fn spawn_tool_probe(&self) {
+        let custom_scrcpy = self.config.paths.scrcpy_path.clone();
+        let custom_adb = self.config.paths.adb_path.clone();
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let scrcpy = probe_scrcpy_version(Some(&custom_scrcpy))
+                .await
+                .map_err(|e| e.to_string());
+            let adb_path = resolve_adb(Some(&custom_adb)).map(|t| (t.path, t.source));
+            let _ = tx
+                .send(BackendEvent::ToolsProbed { scrcpy, adb_path })
+                .await;
+        });
+    }
+
+    fn dispatch_connect_or_switch(&mut self, is_switch: bool) {
+        let Some(dev) = self.selected_device().cloned() else {
+            self.notice = Some("Connect an authorized Android device first".to_string());
+            return;
+        };
+        if !dev.is_authorized() {
+            self.notice =
+                Some("Please accept the USB Debugging prompt on your phone first".to_string());
+            return;
+        }
+        let custom_scrcpy_path = (!self.config.paths.scrcpy_path.trim().is_empty())
+            .then(|| self.config.paths.scrcpy_path.clone());
+        let custom_adb_path = (!self.config.paths.adb_path.trim().is_empty())
+            .then(|| self.config.paths.adb_path.clone());
+
+        let cmd = if is_switch {
+            SessionCommand::SwitchMode {
+                adb: self.adb_client(),
+                serial: dev.serial.clone(),
+                device_label: dev.display_name(),
+                settings: self.config.session.clone(),
+                monitor: self.monitor.clone(),
+                custom_scrcpy_path,
+                custom_adb_path,
+            }
+        } else {
+            SessionCommand::Connect {
+                adb: self.adb_client(),
+                serial: dev.serial.clone(),
+                device_label: dev.display_name(),
+                settings: self.config.session.clone(),
+                monitor: self.monitor.clone(),
+                custom_scrcpy_path,
+                custom_adb_path,
+            }
+        };
+        self.notice = None;
+        self.actor.send(cmd);
+    }
+
+    fn sync_inputs_from_config(&mut self) {
+        self.width_input = self.config.session.width.to_string();
+        self.height_input = self.config.session.height.to_string();
+        self.dpi_input = self.config.session.dpi.to_string();
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Backend(ev) => match ev {
+                BackendEvent::DevicesUpdated(devs) => {
+                    let prev = self.selected_serial.clone().or_else(|| {
+                        let s = self.config.connection.last_serial.clone();
+                        (!s.is_empty()).then_some(s)
+                    });
+                    self.selected_serial = prev
+                        .as_deref()
+                        .and_then(|s| {
+                            devs.iter()
+                                .find(|d| d.serial == s)
+                                .map(|d| d.serial.clone())
+                        })
+                        .or_else(|| {
+                            devs.iter()
+                                .find(|d| d.is_authorized())
+                                .or_else(|| devs.first())
+                                .map(|d| d.serial.clone())
+                        });
+                    self.devices = devs;
+                }
+                BackendEvent::Session(msg) => match msg {
+                    SessionEventMsg::Log { level, message } => {
+                        self.push_log(level, message);
+                    }
+                    SessionEventMsg::StateChanged(state) => {
+                        self.controller_state = state;
+                        self.rss_mb = current_rss_mb();
+                    }
+                    SessionEventMsg::StatusChanged { .. } => {}
+                    SessionEventMsg::SessionExited { reason, .. } => {
+                        self.notice = Some(reason);
+                    }
+                    SessionEventMsg::ErrorToast(err) => {
+                        self.notice = Some(format!("Error: {err}"));
+                    }
+                },
+                BackendEvent::ToolsProbed { scrcpy, adb_path } => {
+                    match scrcpy {
+                        Ok(info) => {
+                            self.push_log(
+                                LogLevel::Info,
+                                format!(
+                                    "[runtime] Ready: {} scrcpy {} ({})",
+                                    info.source.label(),
+                                    info.version,
+                                    info.path.display()
+                                ),
+                            );
+                            self.scrcpy_info = Some(info);
+                            self.scrcpy_error = None;
+                        }
+                        Err(e) => {
+                            self.scrcpy_info = None;
+                            self.scrcpy_error = Some(e);
+                        }
+                    }
+                    self.adb_info = adb_path;
+                }
+                BackendEvent::Notice(msg) => {
+                    self.notice = Some(msg);
+                }
+                BackendEvent::WirelessIpDetected { ip, port } => {
+                    let endpoint = format!("{ip}:{port}");
+                    self.wireless_endpoint_input = endpoint.clone();
+                    self.notice = Some(format!(
+                        "TCP/IP enabled at {endpoint} — unplug USB and click Connect Wireless"
+                    ));
+                }
+            },
+            Message::SelectTab(tab) => self.tab = tab,
+            Message::SelectDevice(label) => {
+                if let Some(dev) = self
+                    .devices
+                    .iter()
+                    .find(|d| format_device_option(d) == label)
                 {
-                    let _ = sess_tx
-                        .send(SessionEventMsg::Log {
-                            level: LogLevel::Error,
-                            message: format!("[launch] {e}"),
-                        })
-                        .await;
-                    let _ = sess_tx
-                        .send(SessionEventMsg::StatusChanged {
-                            running: false,
-                            summary: format!("Launch failed: {e}"),
-                        })
-                        .await;
-                    let _ = ui_tx
-                        .send(UiEvent::Toast {
-                            message: format!("Launch failed: {e}"),
-                        })
-                        .await;
+                    self.selected_serial = Some(dev.serial.clone());
+                    self.config.connection.last_serial = dev.serial.clone();
+                    self.persist_config();
                 }
-            });
-        });
-    }
-
-    // Disconnect button
-    {
-        let state = Rc::clone(&state);
-        disconnect_btn.connect_clicked(move |_| {
-            let supervisor = Arc::clone(&state.supervisor);
-            state.rt.spawn(async move {
-                supervisor.stop_and_wait().await;
-            });
-        });
-    }
-
-    // Wireless ADB buttons
-    {
-        let state = Rc::clone(&state);
-        let host_entry = wireless_host_row.clone();
-        wifi_connect_btn.connect_clicked(move |_| {
-            let raw = host_entry.text().trim().to_string();
-            if raw.is_empty() {
-                let _ = state.ui_tx.try_send(UiEvent::Toast {
-                    message: "Enter IP:Port (e.g. 192.168.1.50:5555)".to_string(),
-                });
-                return;
             }
-            let endpoint = if raw.contains(':') {
-                raw.clone()
-            } else {
-                format!("{raw}:5555")
-            };
-            if let Some((h, p)) = endpoint.rsplit_once(':') {
-                let mut cfg = state.config.borrow_mut();
-                cfg.connection.wireless_host = h.to_string();
-                cfg.connection.wireless_port = p.parse().unwrap_or(5555);
+            Message::ConnectPressed => {
+                let is_switch = self.controller_state.is_connected();
+                self.dispatch_connect_or_switch(is_switch);
             }
-            state.persist_config();
-
-            let adb = state.adb_client();
-            let ui_tx = state.ui_tx.clone();
-            state.rt.spawn(async move {
-                match adb.connect_wireless(&endpoint).await {
-                    Ok(reply) => {
-                        let msg = reply.trim().to_string();
-                        let _ = ui_tx
-                            .send(UiEvent::Session(SessionEventMsg::Log {
-                                level: LogLevel::Info,
-                                message: format!("[wireless] connect {endpoint}: {msg}"),
-                            }))
-                            .await;
-                        let _ = ui_tx.send(UiEvent::Toast { message: msg }).await;
-                    }
-                    Err(e) => {
-                        let _ = ui_tx
-                            .send(UiEvent::Session(SessionEventMsg::Log {
-                                level: LogLevel::Error,
-                                message: format!("[wireless] connect failed: {e}"),
-                            }))
-                            .await;
-                        let _ = ui_tx
-                            .send(UiEvent::Toast {
-                                message: format!("Wireless connect failed: {e}"),
-                            })
-                            .await;
+            Message::DisconnectPressed => {
+                self.actor.disconnect();
+            }
+            Message::ApplyAndRestartPressed => {
+                if self.controller_state.is_connected() || self.controller_state.is_busy() {
+                    self.dispatch_connect_or_switch(true);
+                }
+            }
+            Message::SelectPreset(name) => {
+                if self.config.apply_preset(&name) {
+                    self.sync_inputs_from_config();
+                    self.persist_config();
+                    self.notice = Some(format!("Loaded profile \"{name}\""));
+                    // If already streaming, smoothly async-switch to the new preset (ZERO freeze!).
+                    if self.controller_state.is_connected() {
+                        self.dispatch_connect_or_switch(true);
                     }
                 }
-            });
-        });
-    }
-
-    {
-        let state = Rc::clone(&state);
-        tcpip_btn.connect_clicked(move |_| {
-            let Some(dev) = state.selected_device() else {
-                let _ = state.ui_tx.try_send(UiEvent::Toast {
-                    message: "Plug in a USB phone first to enable TCP/IP mode".to_string(),
-                });
-                return;
-            };
-            let port = state.config.borrow().connection.tcpip_port;
-            let adb = state.adb_client();
-            let ui_tx = state.ui_tx.clone();
-            state.rt.spawn(async move {
-                let ip = adb.detect_wifi_ip(&dev.serial).await;
-                match adb.enable_tcpip(&dev.serial, port).await {
-                    Ok(msg) => {
-                        let _ = ui_tx
-                            .send(UiEvent::Session(SessionEventMsg::Log {
-                                level: LogLevel::Info,
-                                message: format!("[wireless] tcpip:{port} -> {msg}"),
-                            }))
-                            .await;
-                        if let Some(ip) = ip {
-                            let _ = ui_tx.send(UiEvent::WirelessIpDetected { ip, port }).await;
-                        } else {
-                            let _ = ui_tx
-                                .send(UiEvent::Toast {
-                                    message: format!("TCP/IP enabled on port {port}"),
-                                })
+            }
+            Message::PresetNameChanged(v) => self.preset_name_input = v,
+            Message::SavePresetPressed => {
+                let name = self.preset_name_input.trim().to_string();
+                if name.is_empty() {
+                    self.notice = Some("Enter a profile name first".to_string());
+                } else {
+                    self.config.save_preset(name.clone());
+                    self.persist_config();
+                    self.preset_name_input.clear();
+                    self.notice = Some(format!("Saved profile \"{name}\""));
+                }
+            }
+            Message::DeletePresetPressed => {
+                let active = self.config.active_preset.clone();
+                if self.config.delete_preset(&active) {
+                    self.persist_config();
+                    self.notice = Some(format!("Deleted profile \"{active}\""));
+                } else {
+                    self.notice = Some("At least one profile must remain".to_string());
+                }
+            }
+            Message::ToggleWirelessPanel => self.show_wireless = !self.show_wireless,
+            Message::WirelessEndpointChanged(v) => self.wireless_endpoint_input = v,
+            Message::WirelessConnectPressed => {
+                let raw = self.wireless_endpoint_input.trim().to_string();
+                if raw.is_empty() {
+                    self.notice = Some("Enter phone IP:Port (e.g. 192.168.1.50:5555)".to_string());
+                } else {
+                    let endpoint = if raw.contains(':') {
+                        raw
+                    } else {
+                        format!("{raw}:5555")
+                    };
+                    if let Some((h, p)) = endpoint.rsplit_once(':') {
+                        self.config.connection.wireless_host = h.to_string();
+                        self.config.connection.wireless_port = p.parse().unwrap_or(5555);
+                        self.persist_config();
+                    }
+                    let adb = self.adb_client();
+                    let tx = self.event_tx.clone();
+                    self.rt.spawn(async move {
+                        match adb.connect_wireless(&endpoint).await {
+                            Ok(reply) => {
+                                let msg = reply.trim().to_string();
+                                let _ = tx
+                                    .send(BackendEvent::Session(SessionEventMsg::Log {
+                                        level: LogLevel::Info,
+                                        message: format!("[wireless] connect {endpoint}: {msg}"),
+                                    }))
+                                    .await;
+                                let _ = tx.send(BackendEvent::Notice(msg)).await;
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(BackendEvent::Notice(format!(
+                                        "Wireless connect failed: {e}"
+                                    )))
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            }
+            Message::EnableTcpipPressed => {
+                let Some(dev) = self.selected_device().cloned() else {
+                    self.notice = Some("Plug in a USB phone first to enable TCP/IP".to_string());
+                    return Task::none();
+                };
+                let port = self.config.connection.tcpip_port;
+                let adb = self.adb_client();
+                let tx = self.event_tx.clone();
+                self.rt.spawn(async move {
+                    let ip = adb.detect_wifi_ip(&dev.serial).await;
+                    match adb.enable_tcpip(&dev.serial, port).await {
+                        Ok(msg) => {
+                            let _ = tx
+                                .send(BackendEvent::Session(SessionEventMsg::Log {
+                                    level: LogLevel::Info,
+                                    message: format!("[wireless] tcpip:{port} -> {msg}"),
+                                }))
+                                .await;
+                            if let Some(ip) = ip {
+                                let _ =
+                                    tx.send(BackendEvent::WirelessIpDetected { ip, port }).await;
+                            } else {
+                                let _ = tx
+                                    .send(BackendEvent::Notice(format!(
+                                        "TCP/IP enabled on port {port}"
+                                    )))
+                                    .await;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(BackendEvent::Notice(format!("Enable TCP/IP failed: {e}")))
                                 .await;
                         }
                     }
-                    Err(e) => {
-                        let _ = ui_tx
-                            .send(UiEvent::Toast {
-                                message: format!("TCP/IP failed: {e}"),
-                            })
-                            .await;
-                    }
-                }
-            });
-        });
-    }
-
-    {
-        let state = Rc::clone(&state);
-        let pair_ep = pair_endpoint_row.clone();
-        let pair_code = pair_code_row.clone();
-        pair_btn.connect_clicked(move |_| {
-            let endpoint = pair_ep.text().trim().to_string();
-            let code = pair_code.text().trim().to_string();
-            if endpoint.is_empty() || code.is_empty() {
-                let _ = state.ui_tx.try_send(UiEvent::Toast {
-                    message: "Enter both Pairing IP:Port and 6-digit code".to_string(),
                 });
-                return;
             }
-            let adb = state.adb_client();
-            let ui_tx = state.ui_tx.clone();
-            state.rt.spawn(async move {
-                match adb.pair_wireless(&endpoint, &code).await {
-                    Ok(reply) => {
-                        let msg = reply.trim().to_string();
-                        let _ = ui_tx
-                            .send(UiEvent::Session(SessionEventMsg::Log {
-                                level: LogLevel::Info,
-                                message: format!("[wireless] pair {endpoint}: {msg}"),
-                            }))
-                            .await;
-                        let _ = ui_tx.send(UiEvent::Toast { message: msg }).await;
+            Message::PairEndpointChanged(v) => self.pair_endpoint_input = v,
+            Message::PairCodeChanged(v) => self.pair_code_input = v,
+            Message::PairPressed => {
+                let ep = self.pair_endpoint_input.trim().to_string();
+                let code = self.pair_code_input.trim().to_string();
+                if ep.is_empty() || code.is_empty() {
+                    self.notice = Some("Enter both Pairing IP:Port and 6-digit code".to_string());
+                } else {
+                    let adb = self.adb_client();
+                    let tx = self.event_tx.clone();
+                    self.rt.spawn(async move {
+                        match adb.pair_wireless(&ep, &code).await {
+                            Ok(reply) => {
+                                let msg = reply.trim().to_string();
+                                let _ = tx.send(BackendEvent::Notice(msg)).await;
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(BackendEvent::Notice(format!("Pairing failed: {e}")))
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            }
+            Message::SelectMode(mode) => {
+                let changed = self.config.session.mode != mode;
+                self.config.session.mode = mode;
+                self.persist_config();
+                // Bug 3 Fix: Non-blocking async mode switch if already connected!
+                if changed
+                    && (self.controller_state.is_connected() || self.controller_state.is_busy())
+                {
+                    self.dispatch_connect_or_switch(true);
+                }
+            }
+            Message::ToggleAutoResolution(v) => {
+                self.config.session.auto_resolution = v;
+                self.persist_config();
+            }
+            Message::SelectResolutionPreset(name) => {
+                if let Some(preset) = RESOLUTION_PRESETS.iter().find(|r| r.name == name) {
+                    self.config.session.auto_resolution = false;
+                    self.config.session.width = preset.width;
+                    self.config.session.height = preset.height;
+                    self.config.session.dpi = preset.default_dpi;
+                    self.sync_inputs_from_config();
+                    self.persist_config();
+                }
+            }
+            Message::WidthChanged(v) => {
+                self.width_input = v.clone();
+                if let Ok(w) = v.trim().parse::<u32>() {
+                    if (640..=3840).contains(&w) {
+                        self.config.session.width = w;
+                        self.persist_config();
+                    }
+                }
+            }
+            Message::HeightChanged(v) => {
+                self.height_input = v.clone();
+                if let Ok(h) = v.trim().parse::<u32>() {
+                    if (480..=2160).contains(&h) {
+                        self.config.session.height = h;
+                        self.persist_config();
+                    }
+                }
+            }
+            Message::DpiChanged(v) => {
+                self.dpi_input = v.clone();
+                if let Ok(d) = v.trim().parse::<u32>() {
+                    if (120..=480).contains(&d) {
+                        self.config.session.dpi = d;
+                        self.persist_config();
+                    }
+                }
+            }
+            Message::SelectFps(fps) => {
+                self.config.session.max_fps = fps;
+                self.persist_config();
+            }
+            Message::SelectBitrate(b) => {
+                self.config.session.bitrate = b;
+                self.persist_config();
+            }
+            Message::SelectVideoCodec(c) => {
+                self.config.session.video_codec = c;
+                self.persist_config();
+            }
+            Message::ToggleAudio(v) => {
+                self.config.session.enable_audio = v;
+                self.persist_config();
+            }
+            Message::SelectAudioCodec(c) => {
+                self.config.session.audio_codec = c;
+                self.persist_config();
+            }
+            Message::ToggleKeepBluetooth(v) => {
+                self.config.session.keep_bluetooth_audio = v;
+                self.persist_config();
+            }
+            Message::ToggleScreenOff(v) => {
+                self.config.session.turn_screen_off = v;
+                self.persist_config();
+            }
+            Message::ToggleStayAwake(v) => {
+                self.config.session.stay_awake = v;
+                self.persist_config();
+            }
+            Message::ToggleFullscreen(v) => {
+                self.config.session.fullscreen = v;
+                self.persist_config();
+            }
+            Message::ToggleBorderless(v) => {
+                self.config.session.borderless = v;
+                self.persist_config();
+            }
+            Message::ToggleAlwaysOnTop(v) => {
+                self.config.session.always_on_top = v;
+                self.persist_config();
+            }
+            Message::StartAppChanged(v) => {
+                self.config.session.start_app = v;
+                self.persist_config();
+            }
+            Message::ToggleForceStopApp(v) => {
+                self.config.session.force_stop_start_app = v;
+                self.persist_config();
+            }
+            Message::SelectMouseMode(m) => {
+                self.config.session.mouse_mode = m;
+                self.persist_config();
+            }
+            Message::ToggleAuthenticMouseBind(v) => {
+                self.config.session.authentic_dex_mouse_bind = v;
+                self.persist_config();
+            }
+            Message::SelectKeyboardMode(k) => {
+                self.config.session.keyboard_mode = k;
+                self.persist_config();
+            }
+            Message::ToggleClipboardSync(v) => {
+                self.config.session.clipboard_autosync = v;
+                self.persist_config();
+            }
+            Message::SelectShortcutMod(m) => {
+                self.config.session.shortcut_mod = m;
+                self.persist_config();
+            }
+            Message::CustomScrcpyPathChanged(v) => {
+                self.config.paths.scrcpy_path = v;
+                self.persist_config();
+            }
+            Message::CustomAdbPathChanged(v) => {
+                self.config.paths.adb_path = v;
+                self.persist_config();
+            }
+            Message::WindowTitleChanged(v) => {
+                self.config.session.window_title = v;
+                self.persist_config();
+            }
+            Message::ExtraArgsChanged(v) => {
+                self.config.session.extra_args = v;
+                self.persist_config();
+            }
+            Message::ReprobeToolsPressed => {
+                self.spawn_tool_probe();
+                self.notice = Some("Re-detecting bundled and system runtime tools...".to_string());
+            }
+            Message::PreviewCommandPressed => {
+                self.show_logs = true;
+                let ver = self
+                    .scrcpy_info
+                    .as_ref()
+                    .map(|i| i.version.clone())
+                    .unwrap_or_default();
+                let serial = self
+                    .selected_device()
+                    .map(|d| d.serial.clone())
+                    .unwrap_or_else(|| "<DEVICE_SERIAL>".to_string());
+                let label = self
+                    .selected_device()
+                    .map(AdbDevice::display_name)
+                    .unwrap_or_else(|| "Galaxy".to_string());
+                let (w, h, dpi) = self.config.session.resolved_geometry(&self.monitor);
+                let target = match self.config.session.mode {
+                    DisplayMode::NativeDex => ScrcpyDisplayTarget::ExistingDisplay(2),
+                    DisplayMode::VirtualDisplay | DisplayMode::SingleApp => {
+                        ScrcpyDisplayTarget::NewVirtualDisplay {
+                            width: w,
+                            height: h,
+                            dpi,
+                        }
+                    }
+                    DisplayMode::Mirror => ScrcpyDisplayTarget::PrimaryMirror,
+                };
+                match build_scrcpy_invocation(&serial, &label, &self.config.session, &target, &ver)
+                {
+                    Ok(inv) => {
+                        let bin = resolve_scrcpy(Some(&self.config.paths.scrcpy_path))
+                            .map(|t| t.path.display().to_string())
+                            .unwrap_or_else(|| "scrcpy".to_string());
+                        self.push_log(
+                            LogLevel::Info,
+                            format!("[preview] (scrcpy {ver}) {bin} {}", inv.args.join(" ")),
+                        );
                     }
                     Err(e) => {
-                        let _ = ui_tx
-                            .send(UiEvent::Toast {
-                                message: format!("Pairing failed: {e}"),
-                            })
-                            .await;
-                    }
-                }
-            });
-        });
-    }
-
-    // Diagnostics drawer toolbar buttons
-    {
-        let rss_label = rss_label.clone();
-        refresh_rss_btn.connect_clicked(move |_| {
-            rss_label.set_label(&format!("Controller RAM: {:.1} MB RSS", current_rss_mb()));
-        });
-    }
-    {
-        let log_buffer = log_buffer.clone();
-        clear_logs_btn.connect_clicked(move |_| {
-            log_buffer.set_text("");
-        });
-    }
-    {
-        let log_buffer = log_buffer.clone();
-        let window_ref = window.clone();
-        let toast_overlay_ref = toast_overlay.clone();
-        copy_logs_btn.connect_clicked(move |_| {
-            let (start, end) = log_buffer.bounds();
-            let text = log_buffer.text(&start, &end, false);
-            window_ref.clipboard().set_text(text.as_str());
-            toast_overlay_ref.add_toast(adw::Toast::new("Copied diagnostics logs to clipboard"));
-        });
-    }
-
-    // Guaranteed zero-zombie teardown on window close
-    {
-        let state = Rc::clone(&state);
-        window.connect_close_request(move |_| {
-            let supervisor = Arc::clone(&state.supervisor);
-            state.rt.block_on(async move {
-                supervisor.stop_and_wait().await;
-            });
-            glib::Propagation::Proceed
-        });
-    }
-
-    // ── Purely Event-Driven Async UI Event Loop on GMainLoop (0% idle CPU) ──
-    {
-        let state = Rc::clone(&state);
-        let device_combo = device_combo.clone();
-        let connect_btn = connect_btn.clone();
-        let disconnect_btn = disconnect_btn.clone();
-        let session_status_label = session_status_label.clone();
-        let status_banner = status_banner.clone();
-        let scrcpy_status_row = scrcpy_status_row.clone();
-        let adb_status_row = adb_status_row.clone();
-        let toast_overlay = toast_overlay.clone();
-        let log_buffer = log_buffer.clone();
-        let log_view = log_view.clone();
-        let rss_label = rss_label.clone();
-        let wireless_host_row = wireless_host_row.clone();
-
-        glib::spawn_future_local(async move {
-            while let Ok(event) = ui_rx.recv().await {
-                match event {
-                    UiEvent::DevicesUpdated(devs) => {
-                        state.suppress_sync.set(true);
-                        let prev_serial = state.selected_serial.borrow().clone().or_else(|| {
-                            let last = state.config.borrow().connection.last_serial.clone();
-                            if last.is_empty() {
-                                None
-                            } else {
-                                Some(last)
-                            }
-                        });
-
-                        if devs.is_empty() {
-                            device_combo.set_model(Some(&gtk4::StringList::new(&[
-                                "No Android device detected",
-                            ])));
-                            device_combo.set_selected(0);
-                            device_combo.set_sensitive(false);
-                            device_combo.set_subtitle(
-                                "Plug in your Samsung phone via USB (USB Debugging ON) or connect wirelessly below",
-                            );
-                            *state.selected_serial.borrow_mut() = None;
-                            connect_btn.set_sensitive(false);
-                        } else {
-                            let labels: Vec<String> = devs
-                                .iter()
-                                .map(|d| {
-                                    format!("{}  —  {}", d.display_name(), d.summary_subtitle())
-                                })
-                                .collect();
-                            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-                            device_combo.set_model(Some(&gtk4::StringList::new(&refs)));
-                            let idx = prev_serial
-                                .as_deref()
-                                .and_then(|s| devs.iter().position(|d| d.serial == s))
-                                .or_else(|| devs.iter().position(|d| d.is_authorized()))
-                                .unwrap_or(0);
-                            device_combo.set_selected(idx as u32);
-                            device_combo.set_sensitive(true);
-                            let chosen = &devs[idx];
-                            device_combo.set_subtitle(&chosen.summary_subtitle());
-                            *state.selected_serial.borrow_mut() = Some(chosen.serial.clone());
-                            connect_btn
-                                .set_sensitive(chosen.is_authorized() && !state.is_running.get());
-                        }
-
-                        *state.devices.borrow_mut() = devs;
-                        state.suppress_sync.set(false);
-                    }
-                    UiEvent::ToolProbed { scrcpy, adb_path } => {
-                        match scrcpy {
-                            Ok(info) => {
-                                scrcpy_status_row.set_subtitle(&format_tool_status(
-                                    Some(&info.path),
-                                    Some(&info.version),
-                                ));
-                                *state.scrcpy_version.borrow_mut() = Some(info.version);
-                                status_banner.set_revealed(false);
-                            }
-                            Err(err) => {
-                                scrcpy_status_row.set_subtitle(&err);
-                                *state.scrcpy_version.borrow_mut() = None;
-                                status_banner.set_title(
-                                    "scrcpy not found — install via `sudo apt install scrcpy` or set path in Input & System",
-                                );
-                                status_banner.set_revealed(true);
-                            }
-                        }
-                        adb_status_row.set_subtitle(&format_tool_status(adb_path.as_deref(), None));
-                    }
-                    UiEvent::Session(msg) => match msg {
-                        SessionEventMsg::Log { level, message } => {
-                            append_log(&log_buffer, &log_view, level, &message);
-                        }
-                        SessionEventMsg::StatusChanged { running, summary } => {
-                            state.is_running.set(running);
-                            session_status_label.set_label(&format!("Status: {summary}"));
-                            disconnect_btn.set_sensitive(running);
-                            let has_ready_dev =
-                                state.selected_device().is_some_and(|d| d.is_authorized());
-                            connect_btn.set_sensitive(!running && has_ready_dev);
-                            rss_label.set_label(&format!(
-                                "Controller RAM: {:.1} MB RSS",
-                                current_rss_mb()
-                            ));
-                        }
-                        SessionEventMsg::SessionExited { reason, .. } => {
-                            toast_overlay.add_toast(adw::Toast::new(&reason));
-                        }
-                    },
-                    UiEvent::Toast { message } => {
-                        toast_overlay.add_toast(adw::Toast::new(&message));
-                    }
-                    UiEvent::WirelessIpDetected { ip, port } => {
-                        let endpoint = format!("{ip}:{port}");
-                        wireless_host_row.set_text(&endpoint);
-                        toast_overlay.add_toast(adw::Toast::new(&format!(
-                            "TCP/IP ready at {endpoint} — unplug USB and click Connect"
-                        )));
+                        self.push_log(LogLevel::Error, format!("[preview] {e}"));
                     }
                 }
             }
-        });
+            Message::ResetDefaultsPressed => {
+                self.config = AppConfig::default();
+                self.sync_inputs_from_config();
+                self.persist_config();
+                self.spawn_tool_probe();
+                self.notice =
+                    Some("Settings reset to Auto Fullscreen + Authentic DeX defaults".to_string());
+            }
+            Message::ToggleLogsDrawer => {
+                self.show_logs = !self.show_logs;
+                self.rss_mb = current_rss_mb();
+            }
+            Message::ClearLogsPressed => self.logs.clear(),
+            Message::RefreshMemoryPressed => self.rss_mb = current_rss_mb(),
+            Message::WindowCloseRequested(id) => {
+                // Non-blocking shutdown signal to background SessionActor -> closes window cleanly!
+                self.actor.shutdown();
+                return iced::window::close(id);
+            }
+        }
+        Task::none()
     }
 
-    window.present();
+    fn subscription(&self) -> Subscription<Message> {
+        // Purely event-driven subscriptions (0.0% idle CPU, 0% idle GPU!):
+        // 1. Background channel receiver waking ONLY on ADB / scrcpy / probe events.
+        // 2. Window close-request handler for clean child teardown.
+        let rx = self.event_rx.clone();
+        let backend_sub = Subscription::run_with_id(
+            "backend-events",
+            iced::futures::stream::unfold(rx, |rx| async move {
+                let ev = rx.recv().await.ok()?;
+                Some((Message::Backend(ev), rx))
+            })
+            .boxed(),
+        );
+        let close_sub = iced::window::close_requests().map(Message::WindowCloseRequested);
+        Subscription::batch([backend_sub, close_sub])
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let header = self.view_header();
+        let banner = self.view_banner();
+
+        let body: Element<'_, Message> = match self.tab {
+            ActiveTab::Connect => self.view_connect_tab(),
+            ActiveTab::Display => self.view_display_tab(),
+            ActiveTab::Input => self.view_input_tab(),
+        };
+
+        let logs_drawer = self.view_logs_drawer();
+
+        let mut root = column![header].spacing(10).padding(Padding::from([14, 18]));
+        if let Some(b) = banner {
+            root = root.push(b);
+        }
+        root = root
+            .push(scrollable(body).height(Length::Fill))
+            .push(horizontal_rule(1))
+            .push(logs_drawer);
+
+        container(root)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_header(&self) -> Element<'_, Message> {
+        let title_col = column![
+            text(format!("DX Manager v{}", env!("CARGO_PKG_VERSION"))).size(20),
+            text(format!("Host Monitor: {}", self.monitor.label()))
+                .size(12)
+                .color(Color::from_rgb(0.62, 0.68, 0.78)),
+        ]
+        .spacing(2);
+
+        let tab_bar = row![
+            tab_button(
+                "Connect",
+                self.tab == ActiveTab::Connect,
+                ActiveTab::Connect
+            ),
+            tab_button(
+                "Display & Media",
+                self.tab == ActiveTab::Display,
+                ActiveTab::Display,
+            ),
+            tab_button(
+                "Input & System",
+                self.tab == ActiveTab::Input,
+                ActiveTab::Input,
+            ),
+        ]
+        .spacing(8);
+
+        let status_color = match &self.controller_state {
+            ControllerState::Connected { .. } => Color::from_rgb(0.22, 0.78, 0.45),
+            ControllerState::Connecting { .. }
+            | ControllerState::Switching { .. }
+            | ControllerState::Disconnecting { .. } => Color::from_rgb(0.95, 0.68, 0.18),
+            ControllerState::Disconnected => Color::from_rgb(0.55, 0.62, 0.72),
+        };
+        let status_pill = container(
+            text(self.controller_state.status_text())
+                .size(12)
+                .color(status_color),
+        )
+        .padding(Padding::from([6, 10]))
+        .style(pill_style);
+
+        row![
+            title_col,
+            Space::with_width(Length::Fill),
+            tab_bar,
+            Space::with_width(12),
+            status_pill,
+        ]
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn view_banner(&self) -> Option<Element<'_, Message>> {
+        if let Some(err) = &self.scrcpy_error {
+            return Some(
+                container(
+                    text(format!("Runtime warning: {err}"))
+                        .size(13)
+                        .color(Color::from_rgb(1.0, 0.76, 0.45)),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([8, 12]))
+                .style(warn_banner_style)
+                .into(),
+            );
+        }
+        if let Some(notice) = &self.notice {
+            return Some(
+                container(
+                    text(notice)
+                        .size(13)
+                        .color(Color::from_rgb(0.75, 0.88, 1.0)),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([8, 12]))
+                .style(info_banner_style)
+                .into(),
+            );
+        }
+        if self.devices.is_empty() {
+            return Some(
+                container(
+                    text("No device connected — Connect your phone via USB or Wi-Fi (all settings below are editable offline)")
+                        .size(13)
+                        .color(Color::from_rgb(0.78, 0.84, 0.92)),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([8, 12]))
+                .style(info_banner_style)
+                .into(),
+            );
+        }
+        None
+    }
+
+    fn view_connect_tab(&self) -> Element<'_, Message> {
+        let device_options: Vec<String> = self.devices.iter().map(format_device_option).collect();
+        let selected_label = self.selected_device().map(format_device_option);
+        let has_ready_dev = self.selected_device().is_some_and(AdbDevice::is_authorized);
+
+        let device_picker: Element<'_, Message> = if device_options.is_empty() {
+            text("Waiting for USB or Wi-Fi phone (event-driven ADB track-devices, 0% idle polling)...")
+                .size(13)
+                .color(Color::from_rgb(0.60, 0.66, 0.75))
+                .into()
+        } else {
+            pick_list(device_options, selected_label, Message::SelectDevice)
+                .width(Length::Fill)
+                .into()
+        };
+
+        let connect_label = if self.controller_state.is_connected() {
+            "Restart / Apply Active Session"
+        } else if self.controller_state.is_busy() {
+            "Working..."
+        } else {
+            "Connect / Launch Desktop"
+        };
+
+        let mut connect_btn = button(text(connect_label).size(14))
+            .padding(Padding::from([10, 18]))
+            .style(button::primary);
+        if has_ready_dev && !self.controller_state.is_busy() {
+            connect_btn = connect_btn.on_press(Message::ConnectPressed);
+        }
+
+        let mut disconnect_btn = button(text("Disconnect").size(14))
+            .padding(Padding::from([10, 18]))
+            .style(button::danger);
+        if self.controller_state.is_connected() || self.controller_state.is_busy() {
+            disconnect_btn = disconnect_btn.on_press(Message::DisconnectPressed);
+        }
+
+        // Quick Mode Switcher right on Connect tab (tests Bug 3 non-blocking switching directly!)
+        let mode_row = row![
+            text("Quick Mode:").size(13).width(110),
+            pick_list(
+                DisplayMode::ALL.as_slice(),
+                Some(self.config.session.mode),
+                Message::SelectMode,
+            )
+            .width(Length::Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let (eff_w, eff_h, eff_dpi) = self.config.session.resolved_geometry(&self.monitor);
+        let summary_line = text(format!(
+            "Target: {}×{} @ {} DPI • {} FPS • {} • {} • Keyboard: {} • Shortcut Mod: {}",
+            eff_w,
+            eff_h,
+            eff_dpi,
+            self.config.session.max_fps,
+            self.config.session.bitrate,
+            if self.config.session.fullscreen {
+                "Fullscreen"
+            } else {
+                "Windowed"
+            },
+            self.config
+                .session
+                .keyboard_mode
+                .as_scrcpy_name()
+                .to_uppercase(),
+            self.config.session.shortcut_mod.as_scrcpy_name(),
+        ))
+        .size(12)
+        .color(Color::from_rgb(0.62, 0.70, 0.80));
+
+        let device_card = card(
+            "Connected Device & Launch",
+            column![
+                device_picker,
+                mode_row,
+                summary_line,
+                row![connect_btn, disconnect_btn].spacing(12),
+            ]
+            .spacing(10),
+        );
+
+        // Profiles & Presets card
+        let preset_names: Vec<String> =
+            self.config.presets.iter().map(|p| p.name.clone()).collect();
+        let presets_card = card(
+            "Profiles & Presets",
+            column![
+                row![
+                    text("Active Profile:").size(13).width(110),
+                    pick_list(
+                        preset_names,
+                        Some(self.config.active_preset.clone()),
+                        Message::SelectPreset,
+                    )
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text_input(
+                        "Save current settings as new profile...",
+                        &self.preset_name_input,
+                    )
+                    .on_input(Message::PresetNameChanged)
+                    .width(Length::Fill),
+                    button(text("Save")).on_press(Message::SavePresetPressed),
+                    button(text("Delete Active"))
+                        .style(button::secondary)
+                        .on_press(Message::DeletePresetPressed),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10),
+        );
+
+        // Wireless ADB collapsible card
+        let mut wireless_col = column![row![
+            text("Connect over Wi-Fi without a USB cable (TCP/IP & Android 11+ Pairing)").size(13),
+            Space::with_width(Length::Fill),
+            button(text(if self.show_wireless { "Hide" } else { "Show" }))
+                .style(button::secondary)
+                .on_press(Message::ToggleWirelessPanel),
+        ]
+        .align_y(Alignment::Center)]
+        .spacing(10);
+
+        if self.show_wireless {
+            wireless_col = wireless_col
+                .push(
+                    row![
+                        text_input(
+                            "Phone IP:Port (e.g. 192.168.1.50:5555)",
+                            &self.wireless_endpoint_input
+                        )
+                        .on_input(Message::WirelessEndpointChanged)
+                        .width(Length::Fill),
+                        button(text("Connect Wireless"))
+                            .style(button::primary)
+                            .on_press(Message::WirelessConnectPressed),
+                        button(text("Enable TCP/IP (USB)"))
+                            .style(button::secondary)
+                            .on_press(Message::EnableTcpipPressed),
+                    ]
+                    .spacing(8),
+                )
+                .push(
+                    row![
+                        text_input("Pairing IP:Port", &self.pair_endpoint_input)
+                            .on_input(Message::PairEndpointChanged)
+                            .width(Length::Fill),
+                        text_input("6-Digit Code", &self.pair_code_input)
+                            .on_input(Message::PairCodeChanged)
+                            .width(140),
+                        button(text("Pair")).on_press(Message::PairPressed),
+                    ]
+                    .spacing(8),
+                );
+        }
+
+        let wireless_card = card("Wireless ADB (Wi-Fi DeX)", wireless_col);
+
+        column![device_card, presets_card, wireless_card]
+            .spacing(12)
+            .padding(Padding::from([0, 4]))
+            .into()
+    }
+
+    fn view_display_tab(&self) -> Element<'_, Message> {
+        let s = &self.config.session;
+
+        let res_names: Vec<String> = RESOLUTION_PRESETS
+            .iter()
+            .map(|r| r.name.to_string())
+            .collect();
+        let current_res = RESOLUTION_PRESETS
+            .iter()
+            .find(|r| r.width == s.width && r.height == s.height)
+            .map(|r| r.name.to_string());
+
+        let mut display_col = column![
+            row![
+                text("Session Mode:").size(13).width(150),
+                pick_list(
+                    DisplayMode::ALL.as_slice(),
+                    Some(s.mode),
+                    Message::SelectMode
+                )
+                .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            toggler(s.auto_resolution)
+                .label(format!(
+                    "Auto Match Host Monitor ({})",
+                    self.monitor.label()
+                ))
+                .on_toggle(Message::ToggleAutoResolution),
+        ]
+        .spacing(10);
+
+        if !s.auto_resolution {
+            display_col = display_col
+                .push(
+                    row![
+                        text("Resolution Preset:").size(13).width(150),
+                        pick_list(res_names, current_res, Message::SelectResolutionPreset)
+                            .width(Length::Fill),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .push(
+                    row![
+                        text("Width:").size(13),
+                        text_input("1920", &self.width_input)
+                            .on_input(Message::WidthChanged)
+                            .width(90),
+                        text("Height:").size(13),
+                        text_input("1080", &self.height_input)
+                            .on_input(Message::HeightChanged)
+                            .width(90),
+                        text("DPI:").size(13),
+                        text_input("160", &self.dpi_input)
+                            .on_input(Message::DpiChanged)
+                            .width(80),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                );
+        }
+
+        let display_card = card("Display & Virtual Desktop", display_col);
+
+        let bitrate_options: Vec<String> =
+            BITRATE_OPTIONS.iter().map(|b| (*b).to_string()).collect();
+        let media_card = card(
+            "Video & Audio Streaming",
+            column![
+                row![
+                    text("Max FPS:").size(13).width(130),
+                    pick_list(FPS_OPTIONS, Some(s.max_fps), Message::SelectFps).width(120),
+                    Space::with_width(12),
+                    text("Bitrate:").size(13),
+                    pick_list(
+                        bitrate_options,
+                        Some(s.bitrate.clone()),
+                        Message::SelectBitrate
+                    )
+                    .width(110),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text("Video Codec:").size(13).width(130),
+                    pick_list(
+                        VideoCodec::ALL.as_slice(),
+                        Some(s.video_codec),
+                        Message::SelectVideoCodec,
+                    )
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                toggler(s.enable_audio)
+                    .label("Forward Phone / DeX Audio to Host Speakers")
+                    .on_toggle(Message::ToggleAudio),
+                row![
+                    text("Audio Codec:").size(13).width(130),
+                    pick_list(
+                        AudioCodec::ALL.as_slice(),
+                        Some(s.audio_codec),
+                        Message::SelectAudioCodec,
+                    )
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                toggler(s.keep_bluetooth_audio)
+                    .label("Keep Bluetooth Audio on Phone (Samsung Native DeX)")
+                    .on_toggle(Message::ToggleKeepBluetooth),
+            ]
+            .spacing(10),
+        );
+
+        let window_card = card(
+            "Window, Power & Single-App Options",
+            column![
+                row![
+                    toggler(s.fullscreen)
+                        .label("Launch Fullscreen")
+                        .on_toggle(Message::ToggleFullscreen),
+                    Space::with_width(18),
+                    toggler(s.borderless)
+                        .label("Borderless")
+                        .on_toggle(Message::ToggleBorderless),
+                    Space::with_width(18),
+                    toggler(s.always_on_top)
+                        .label("Always on Top")
+                        .on_toggle(Message::ToggleAlwaysOnTop),
+                ],
+                row![
+                    toggler(s.turn_screen_off)
+                        .label("Turn Phone Screen Off")
+                        .on_toggle(Message::ToggleScreenOff),
+                    Space::with_width(18),
+                    toggler(s.stay_awake)
+                        .label("Keep Phone Awake")
+                        .on_toggle(Message::ToggleStayAwake),
+                ],
+                row![
+                    text("Start App Pkg:").size(13).width(130),
+                    text_input("Optional (e.g. com.android.chrome)", &s.start_app)
+                        .on_input(Message::StartAppChanged)
+                        .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                toggler(s.force_stop_start_app)
+                    .label("Force-stop app before launching (`--start-app=+package`)")
+                    .on_toggle(Message::ToggleForceStopApp),
+            ]
+            .spacing(10),
+        );
+
+        let mut col = column![display_card, media_card, window_card]
+            .spacing(12)
+            .padding(Padding::from([0, 4]));
+        if self.controller_state.is_connected() {
+            col = col.push(
+                button(text("Apply Display Changes & Restart Active Stream"))
+                    .style(button::primary)
+                    .on_press(Message::ApplyAndRestartPressed),
+            );
+        }
+        col.into()
+    }
+
+    fn view_input_tab(&self) -> Element<'_, Message> {
+        let s = &self.config.session;
+
+        let input_card = card(
+            "Authentic Samsung DeX Input & Shortcuts",
+            column![
+                row![
+                    text("Keyboard Mode:").size(13).width(150),
+                    pick_list(
+                        KeyboardMode::ALL.as_slice(),
+                        Some(s.keyboard_mode),
+                        Message::SelectKeyboardMode,
+                    )
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text("Mouse Mode:").size(13).width(150),
+                    pick_list(
+                        MouseMode::ALL.as_slice(),
+                        Some(s.mouse_mode),
+                        Message::SelectMouseMode,
+                    )
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                toggler(s.authentic_dex_mouse_bind)
+                    .label("Authentic DeX Right-Click Context Menus (`--mouse-bind=++++:bhsn`)")
+                    .on_toggle(Message::ToggleAuthenticMouseBind),
+                row![
+                    text("scrcpy Shortcut Mod:").size(13).width(150),
+                    pick_list(
+                        ShortcutMod::ALL.as_slice(),
+                        Some(s.shortcut_mod),
+                        Message::SelectShortcutMod,
+                    )
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                toggler(s.clipboard_autosync)
+                    .label("Automatic Bidirectional Clipboard Sync")
+                    .on_toggle(Message::ToggleClipboardSync),
+                text("Tip: With UHID + Right Ctrl, Left Ctrl+C/V/S/Z/A & Alt+Tab go directly to Samsung DeX. Press Right Ctrl + K once on your phone to add Arabic & English physical layouts.")
+                    .size(12)
+                    .color(Color::from_rgb(0.64, 0.74, 0.86)),
+            ]
+            .spacing(10),
+        );
+
+        let scrcpy_status = match (&self.scrcpy_info, &self.scrcpy_error) {
+            (Some(info), _) => {
+                format_tool_status(Some(&info.path), Some(info.source), Some(&info.version))
+            }
+            (None, Some(err)) => format!("Missing — {err}"),
+            (None, None) => "Probing bundled runtime...".to_string(),
+        };
+        let adb_status = match &self.adb_info {
+            Some((path, src)) => format_tool_status(Some(path), Some(*src), None),
+            None => "Not found".to_string(),
+        };
+
+        let runtime_card = card(
+            "Bundled Runtime & Advanced Settings",
+            column![
+                text(format!("scrcpy: {scrcpy_status}")).size(12),
+                text(format!("adb:    {adb_status}")).size(12),
+                row![
+                    text("Custom scrcpy:").size(13).width(130),
+                    text_input(
+                        "Leave blank to prefer bundled scrcpy",
+                        &self.config.paths.scrcpy_path,
+                    )
+                    .on_input(Message::CustomScrcpyPathChanged)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text("Custom adb:").size(13).width(130),
+                    text_input(
+                        "Leave blank to prefer bundled adb",
+                        &self.config.paths.adb_path,
+                    )
+                    .on_input(Message::CustomAdbPathChanged)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text("Window Title:").size(13).width(130),
+                    text_input("DX Manager - DeX Station", &s.window_title)
+                        .on_input(Message::WindowTitleChanged)
+                        .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text("Extra Args:").size(13).width(130),
+                    text_input("Optional extra scrcpy flags", &s.extra_args)
+                        .on_input(Message::ExtraArgsChanged)
+                        .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    button(text("Re-detect Runtime")).on_press(Message::ReprobeToolsPressed),
+                    button(text("Preview Command"))
+                        .style(button::secondary)
+                        .on_press(Message::PreviewCommandPressed),
+                    Space::with_width(Length::Fill),
+                    button(text("Reset Defaults"))
+                        .style(button::danger)
+                        .on_press(Message::ResetDefaultsPressed),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10),
+        );
+
+        column![input_card, runtime_card]
+            .spacing(12)
+            .padding(Padding::from([0, 4]))
+            .into()
+    }
+
+    fn view_logs_drawer(&self) -> Element<'_, Message> {
+        let toggle_label = if self.show_logs {
+            format!("▼ Hide Diagnostics & Live Logs ({})", self.logs.len())
+        } else {
+            format!("▶ Diagnostics & Live Logs ({})", self.logs.len())
+        };
+
+        let rss_text = if self.rss_mb > 0.0 {
+            format!("Controller RAM: {:.1} MB RSS", self.rss_mb)
+        } else {
+            "Idle GPU: 0% (tiny-skia reactive)".to_string()
+        };
+
+        let bar = row![
+            button(text(toggle_label).size(12))
+                .style(button::text)
+                .on_press(Message::ToggleLogsDrawer),
+            Space::with_width(Length::Fill),
+            text(rss_text)
+                .size(12)
+                .color(Color::from_rgb(0.58, 0.65, 0.74)),
+            button(text("Refresh").size(12))
+                .style(button::text)
+                .on_press(Message::RefreshMemoryPressed),
+            button(text("Clear").size(12))
+                .style(button::text)
+                .on_press(Message::ClearLogsPressed),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if !self.show_logs {
+            return bar.into();
+        }
+
+        let joined = if self.logs.is_empty() {
+            "No diagnostic logs yet.".to_string()
+        } else {
+            self.logs.iter().cloned().collect::<Vec<_>>().join("\n")
+        };
+
+        let log_box = container(
+            scrollable(text(joined).size(11).font(iced::Font::MONOSPACE))
+                .height(Length::Fixed(140.0))
+                .width(Length::Fill),
+        )
+        .padding(8)
+        .style(log_container_style);
+
+        column![bar, log_box].spacing(6).into()
+    }
 }
 
-fn trigger_tool_probe(state: &Rc<SharedState>) {
-    let custom_scrcpy = state.config.borrow().paths.scrcpy_path.clone();
-    let custom_adb = state.config.borrow().paths.adb_path.clone();
-    let ui_tx = state.ui_tx.clone();
-    state.rt.spawn(async move {
-        let scrcpy = probe_scrcpy_version(Some(&custom_scrcpy))
-            .await
-            .map_err(|e| e.to_string());
-        let adb_path = detect_adb_binary(Some(&custom_adb));
-        let _ = ui_tx.send(UiEvent::ToolProbed { scrcpy, adb_path }).await;
-    });
+fn tab_button<'a>(label: &'a str, active: bool, tab: ActiveTab) -> Element<'a, Message> {
+    button(text(label).size(13))
+        .padding(Padding::from([7, 14]))
+        .style(if active {
+            button::primary
+        } else {
+            button::secondary
+        })
+        .on_press(Message::SelectTab(tab))
+        .into()
 }
 
-fn append_log(buffer: &gtk4::TextBuffer, view: &gtk4::TextView, level: LogLevel, line: &str) {
-    let mut end = buffer.end_iter();
-    buffer.insert(&mut end, &format!("[{}] {line}\n", level.tag()));
-    // Cap buffer at ~1000 lines so long sessions never leak memory.
-    if buffer.line_count() > 1000 {
-        let start = buffer.start_iter();
-        if let Some(cut) = buffer.iter_at_line(buffer.line_count() - 800) {
-            let mut s = start;
-            let mut c = cut;
-            buffer.delete(&mut s, &mut c);
+fn card<'a>(title: &'a str, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(
+        column![
+            text(title)
+                .size(15)
+                .color(Color::from_rgb(0.86, 0.91, 0.98)),
+            content.into(),
+        ]
+        .spacing(10),
+    )
+    .width(Length::Fill)
+    .padding(14)
+    .style(card_style)
+    .into()
+}
+
+fn card_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.11, 0.13, 0.17))),
+        border: Border {
+            color: Color::from_rgb(0.20, 0.24, 0.31),
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+fn pill_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.13, 0.16, 0.21))),
+        border: Border {
+            color: Color::from_rgb(0.24, 0.29, 0.37),
+            width: 1.0,
+            radius: 14.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+fn info_banner_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.10, 0.17, 0.26))),
+        border: Border {
+            color: Color::from_rgb(0.20, 0.36, 0.56),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+fn warn_banner_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.24, 0.16, 0.08))),
+        border: Border {
+            color: Color::from_rgb(0.58, 0.36, 0.14),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+fn log_container_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.07, 0.08, 0.11))),
+        border: Border {
+            color: Color::from_rgb(0.18, 0.21, 0.27),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+fn format_device_option(dev: &AdbDevice) -> String {
+    format!("{}  —  {}", dev.display_name(), dev.summary_subtitle())
+}
+
+/// Launch the unified cross-platform reactive Control Center (Linux & Windows).
+pub fn run_control_center(initial_config: AppConfig) -> i32 {
+    let window_settings = iced::window::Settings {
+        size: iced::Size::new(900.0, 680.0),
+        min_size: Some(iced::Size::new(720.0, 520.0)),
+        exit_on_close_request: false,
+        ..iced::window::Settings::default()
+    };
+
+    let result = iced::application(
+        "DX Manager — Samsung DeX & Android Desktop Control Center",
+        ControlCenter::update,
+        ControlCenter::view,
+    )
+    .subscription(ControlCenter::subscription)
+    .theme(|_| Theme::TokyoNightStorm)
+    .window(window_settings)
+    .run_with(move || ControlCenter::new(initial_config));
+
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            tracing::error!("GUI failed to start: {e}");
+            1
         }
     }
-    let mut new_end = buffer.end_iter();
-    view.scroll_to_iter(&mut new_end, 0.0, false, 0.0, 0.0);
 }

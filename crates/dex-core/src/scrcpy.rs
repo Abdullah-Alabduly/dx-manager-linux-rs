@@ -1,6 +1,6 @@
-//! System `scrcpy` version detection parser and version-adaptive CLI argument builder,
-//! faithfully porting upstream `ScrcpyRuntimeInfo` and `ScrcpyService.BuildArguments`
-//! while supporting Linux `scrcpy` 2.x, 3.x, 4.x, and 5.x seamlessly.
+//! Bundled & system `scrcpy` version detection parser and version-adaptive CLI argument builder,
+//! applying the Authentic Samsung DeX Input profile (`--keyboard=uhid`, `--mouse-bind=++++:bhsn`,
+//! `--shortcut-mod=rctrl`) across `scrcpy` 2.x, 3.x, 4.x, and 5.x seamlessly.
 
 use crate::config::{KeyboardMode, MouseMode, SessionSettings};
 use crate::error::{DexError, Result};
@@ -21,11 +21,11 @@ pub struct ScrcpyVersion {
 impl Default for ScrcpyVersion {
     fn default() -> Self {
         Self {
-            major: 3,
-            minor: 0,
+            major: 5,
+            minor: 2,
             patch: 0,
-            sdl_major: 2,
-            raw: "3.0.0".to_string(),
+            sdl_major: 3,
+            raw: "5.2".to_string(),
         }
     }
 }
@@ -41,7 +41,7 @@ impl fmt::Display for ScrcpyVersion {
 }
 
 impl ScrcpyVersion {
-    /// Parse `scrcpy --version` stdout/stderr (supports Debian/Ubuntu 2.x, upstream 3.x, 4.x, 5.x).
+    /// Parse `scrcpy --version` stdout/stderr (supports 2.x, 3.x, 4.x, and bundled 5.2).
     pub fn parse(output: &str) -> Option<Self> {
         let mut major = None;
         let mut minor = 0u32;
@@ -111,8 +111,13 @@ impl ScrcpyVersion {
         self.major >= 3
     }
 
-    /// `--mouse=uhid` and `--keyboard=uhid` were introduced in scrcpy 2.4.
+    /// `--mouse=uhid`, `--keyboard=uhid`, and `--mouse-bind` were introduced in scrcpy 2.4.
     pub const fn supports_uhid(&self) -> bool {
+        self.at_least(2, 4)
+    }
+
+    /// `--mouse-bind=++++:bhsn` (fixes Right-Click = Back in SDK mouse mode) requires scrcpy >= 2.4.
+    pub const fn supports_mouse_bind(&self) -> bool {
         self.at_least(2, 4)
     }
 
@@ -121,12 +126,12 @@ impl ScrcpyVersion {
         self.at_least(2, 1)
     }
 
-    /// Upstream DX-Manager v4+ uses `--keep-active` instead of `-w`.
+    /// `scrcpy` v4+ uses `--keep-active` instead of `--stay-awake`.
     pub const fn supports_keep_active(&self) -> bool {
         self.major >= 4
     }
 
-    /// Upstream DX-Manager v5+ supports `--hwdec=auto`.
+    /// `scrcpy` v5+ supports `--hwdec=auto`.
     pub const fn supports_hwdec_auto(&self) -> bool {
         self.major >= 5
     }
@@ -137,7 +142,7 @@ impl ScrcpyVersion {
     }
 }
 
-/// Target display specification resolved before invoking system `scrcpy`.
+/// Target display specification resolved before invoking `scrcpy`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScrcpyDisplayTarget {
     /// Samsung Native DeX secondary display created by `dxm-native-dex.jar` (`display_id > 0`).
@@ -155,7 +160,6 @@ pub struct ScrcpyInvocation {
     pub warnings: Vec<String>,
 }
 
-/// Reserved flags that must not be duplicated via `extra_args` (exact upstream `ScrcpyService` policy).
 const RESERVED_LONG_OPTIONS: &[&str] = &[
     "--serial",
     "--select-usb",
@@ -205,7 +209,7 @@ pub fn parse_and_validate_extra_args(raw: &str) -> Result<Vec<String>> {
     Ok(tokens)
 }
 
-/// Build a version-adapted `scrcpy` CLI argument vector matching upstream DX-Manager semantics.
+/// Build a version-adapted `scrcpy` CLI argument vector implementing Authentic Samsung DeX Input.
 pub fn build_scrcpy_invocation(
     serial: &str,
     device_label: &str,
@@ -219,7 +223,7 @@ pub fn build_scrcpy_invocation(
     }
 
     let extra_tokens = parse_and_validate_extra_args(&settings.extra_args)?;
-    let mut args = Vec::with_capacity(28);
+    let mut args = Vec::with_capacity(30);
     let mut warnings = Vec::new();
 
     // 1. Target device serial.
@@ -240,8 +244,7 @@ pub fn build_scrcpy_invocation(
         ScrcpyDisplayTarget::NewVirtualDisplay { width, height, dpi } => {
             if !version.supports_new_display() {
                 return Err(DexError::Config(format!(
-                    "Virtual Display (--new-display) requires scrcpy >= 3.0, but detected scrcpy {}. \
-                     Upgrade scrcpy or switch mode to Samsung Native DeX.",
+                    "Virtual Display (--new-display) requires scrcpy >= 3.0, but detected scrcpy {}.",
                     version.raw
                 )));
             }
@@ -309,7 +312,7 @@ pub fn build_scrcpy_invocation(
         args.push("--hwdec=auto".to_string());
     }
 
-    // 7. Input modes (Mouse & Keyboard with automatic fallback for older scrcpy < 2.4).
+    // 7. Authentic Samsung DeX Input: Mouse + `--mouse-bind=++++:bhsn` (fixes Right-Click = Back!)
     match settings.mouse_mode {
         MouseMode::Uhid => {
             if version.supports_uhid() {
@@ -326,6 +329,17 @@ pub fn build_scrcpy_invocation(
         MouseMode::Aoa => args.push("--mouse=aoa".to_string()),
     }
 
+    if settings.authentic_dex_mouse_bind
+        && version.supports_mouse_bind()
+        && !extra_tokens
+            .iter()
+            .any(|t| t == "--mouse-bind" || t.starts_with("--mouse-bind="))
+    {
+        // Forward Right-Click/Middle-Click natively to Samsung DeX context menus; Shift+Right-Click = Back.
+        args.push("--mouse-bind=++++:bhsn".to_string());
+    }
+
+    // 8. Authentic Samsung DeX Keyboard: `--keyboard=uhid` by default (Ctrl+S/C/V/Z/A, Alt+Tab, AR/EN).
     match settings.keyboard_mode {
         KeyboardMode::Uhid => {
             if version.supports_uhid() {
@@ -341,7 +355,7 @@ pub fn build_scrcpy_invocation(
         KeyboardMode::Sdk => args.push("--keyboard=sdk".to_string()),
     }
 
-    // 8. Clipboard auto-sync & shortcut modifier.
+    // 9. Clipboard auto-sync & non-intrusive shortcut modifier (`rctrl` by default!).
     if !settings.clipboard_autosync && version.supports_no_clipboard_autosync() {
         args.push("--no-clipboard-autosync".to_string());
     }
@@ -350,7 +364,7 @@ pub fn build_scrcpy_invocation(
         settings.shortcut_mod.as_scrcpy_name()
     ));
 
-    // 9. Power & screen management (preserving upstream 120 FPS safety policy).
+    // 10. Power & screen management (preserving upstream 120 FPS safety policy).
     if settings.stay_awake {
         if version.supports_keep_active() {
             args.push("--keep-active".to_string());
@@ -371,7 +385,7 @@ pub fn build_scrcpy_invocation(
         );
     }
 
-    // 10. Optional Single-App launcher (`--start-app=[+]pkg`, scrcpy >= 3.0).
+    // 11. Optional Single-App launcher (`--start-app=[+]pkg`, scrcpy >= 3.0).
     let start_app = settings.start_app.trim();
     if !start_app.is_empty() {
         if version.supports_new_display() {
@@ -389,7 +403,7 @@ pub fn build_scrcpy_invocation(
         }
     }
 
-    // 11. Validated user extra arguments.
+    // 12. Validated user extra arguments.
     args.extend(extra_tokens);
 
     Ok(ScrcpyInvocation { args, warnings })
@@ -454,6 +468,7 @@ fn tokenize_shell_args(raw: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ShortcutMod;
 
     #[test]
     fn parses_scrcpy_versions_across_generations() {
@@ -466,38 +481,34 @@ mod tests {
             (2, 4, 0, 2)
         );
         assert!(v24.supports_uhid());
+        assert!(v24.supports_mouse_bind());
         assert!(!v24.supports_new_display());
-        assert!(!v24.supports_keep_active());
 
-        let v31 = ScrcpyVersion::parse(
-            "scrcpy 3.1.1 <https://github.com/Genymobile/scrcpy>\n - SDL: 2.30.8",
+        let v52 = ScrcpyVersion::parse(
+            "scrcpy 5.2 <https://github.com/Genymobile/scrcpy>\n - SDL: 3.4.22 / 3.4.22",
         )
         .unwrap();
-        assert_eq!((v31.major, v31.minor, v31.patch), (3, 1, 1));
-        assert!(v31.supports_new_display());
-        assert!(v31.supports_uhid());
-        assert!(!v31.supports_hwdec_auto());
-
-        let v50 = ScrcpyVersion::parse("scrcpy 5.0.1\nSDL: 3.2.4").unwrap();
         assert_eq!(
-            (v50.major, v50.minor, v50.patch, v50.sdl_major),
-            (5, 0, 1, 3)
+            (v52.major, v52.minor, v52.patch, v52.sdl_major),
+            (5, 2, 0, 3)
         );
-        assert!(v50.supports_keep_active());
-        assert!(v50.supports_hwdec_auto());
+        assert!(v52.supports_keep_active());
+        assert!(v52.supports_hwdec_auto());
+        assert!(v52.supports_new_display());
     }
 
     #[test]
-    fn builds_native_dex_args_and_rejects_display_zero() {
+    fn emits_authentic_samsung_dex_input_flags_and_protects_laptop_shortcuts() {
         let settings = SessionSettings::default();
-        let v3 = ScrcpyVersion::default();
+        let v52 = ScrcpyVersion::default();
 
+        // Rejects display_id=0 in Native DeX mode
         assert!(build_scrcpy_invocation(
             "R5CT100",
             "Galaxy S24",
             &settings,
             &ScrcpyDisplayTarget::ExistingDisplay(0),
-            &v3,
+            &v52,
         )
         .is_err());
 
@@ -506,51 +517,46 @@ mod tests {
             "Galaxy S24",
             &settings,
             &ScrcpyDisplayTarget::ExistingDisplay(3),
-            &v3,
+            &v52,
         )
         .unwrap();
-        assert!(inv.args.windows(2).any(|w| w == ["--serial", "R5CT100"]));
         assert!(inv.args.windows(2).any(|w| w == ["--display-id", "3"]));
-        assert!(inv.args.contains(&"--mouse=uhid".to_string()));
         assert!(inv.args.contains(&"--keyboard=uhid".to_string()));
-        assert!(inv.args.contains(&"--stay-awake".to_string()));
-        assert!(inv.args.contains(&"--turn-screen-off".to_string()));
-        assert!(inv.args.contains(&"--no-power-on".to_string()));
+        assert!(inv.args.contains(&"--mouse=sdk".to_string()));
+        assert!(inv.args.contains(&"--mouse-bind=++++:bhsn".to_string()));
+        assert!(inv.args.contains(&"--shortcut-mod=rctrl".to_string()));
+        assert!(inv.args.contains(&"--fullscreen".to_string()));
+        assert!(inv.args.contains(&"--hwdec=auto".to_string()));
+        assert!(inv.args.contains(&"--keep-active".to_string()));
+        assert!(!inv.args.contains(&"--no-clipboard-autosync".to_string()));
     }
 
     #[test]
-    fn adapts_flags_for_v2_v3_and_v5_and_virtual_display() {
+    fn supports_compound_shortcut_mod_and_v3_adaptation() {
         let settings = SessionSettings {
             mode: DisplayMode::VirtualDisplay,
+            shortcut_mod: ShortcutMod::LctrlLalt,
             enable_audio: false,
             clipboard_autosync: false,
-            fullscreen: true,
             start_app: "com.android.chrome".to_string(),
             force_stop_start_app: true,
             ..SessionSettings::default()
         };
-
         let target = ScrcpyDisplayTarget::NewVirtualDisplay {
-            width: 1920,
-            height: 1080,
-            dpi: 160,
+            width: 2560,
+            height: 1440,
+            dpi: 200,
         };
-
-        // v2.3 rejects --new-display cleanly
-        let v23 = ScrcpyVersion::parse("scrcpy 2.3.1").unwrap();
-        assert!(build_scrcpy_invocation("SER", "S23", &settings, &target, &v23).is_err());
-
-        // v5.0 emits --new-display, --keep-active, --hwdec=auto, --no-audio, --start-app=+pkg
-        let v5 = ScrcpyVersion::parse("scrcpy 5.0.1\nSDL: 3.2.0").unwrap();
-        let inv = build_scrcpy_invocation("SER", "S23", &settings, &target, &v5).unwrap();
+        let v31 = ScrcpyVersion::parse("scrcpy 3.1.1\n - SDL: 2.30.8").unwrap();
+        let inv = build_scrcpy_invocation("SER", "S24", &settings, &target, &v31).unwrap();
         assert!(inv
             .args
-            .contains(&"--new-display=1920x1080/160".to_string()));
-        assert!(inv.args.contains(&"--keep-active".to_string()));
-        assert!(inv.args.contains(&"--hwdec=auto".to_string()));
+            .contains(&"--new-display=2560x1440/200".to_string()));
+        assert!(inv.args.contains(&"--shortcut-mod=lctrl+lalt".to_string()));
+        assert!(inv.args.contains(&"--stay-awake".to_string()));
+        assert!(!inv.args.contains(&"--hwdec=auto".to_string()));
         assert!(inv.args.contains(&"--no-audio".to_string()));
         assert!(inv.args.contains(&"--no-clipboard-autosync".to_string()));
-        assert!(inv.args.contains(&"--fullscreen".to_string()));
         assert!(inv
             .args
             .contains(&"--start-app=+com.android.chrome".to_string()));

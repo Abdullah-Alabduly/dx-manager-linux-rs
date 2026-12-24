@@ -1,5 +1,6 @@
-//! Zero-overhead on-demand Linux process resource profiler reading `/proc/self/statm`
-//! and `/proc/self/stat`. Never runs background polling threads.
+//! Zero-overhead on-demand process resource profiler reading `/proc/self/statm`
+//! and `/proc/self/stat` on Linux with safe cross-platform fallbacks on Windows/macOS.
+//! Never runs background polling threads.
 
 use serde::Serialize;
 
@@ -11,7 +12,8 @@ pub struct ProcessMetrics {
     pub cpu_sys_ms: u64,
 }
 
-/// Read current process resident set size (MiB) from Linux `/proc/self/statm`.
+/// Read current process resident set size (MiB).
+#[cfg(target_os = "linux")]
 pub fn current_rss_mb() -> f32 {
     let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
         return 0.0;
@@ -28,12 +30,17 @@ pub fn current_rss_mb() -> f32 {
     (resident_pages * page_size) as f32 / (1024.0 * 1024.0)
 }
 
-/// Read cumulative process user + system CPU time (ms) from `/proc/self/stat`.
+#[cfg(not(target_os = "linux"))]
+pub fn current_rss_mb() -> f32 {
+    0.0
+}
+
+/// Read cumulative process user + system CPU time (ms).
+#[cfg(target_os = "linux")]
 pub fn current_cpu_ms() -> (u64, u64) {
     let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
         return (0, 0);
     };
-    // Fields after the closing `)` of comm: index 0 is state (field 3), utime is index 11 (field 14), stime is index 12 (field 15).
     let Some((_, after_comm)) = stat.rsplit_once(')') else {
         return (0, 0);
     };
@@ -54,6 +61,11 @@ pub fn current_cpu_ms() -> (u64, u64) {
     )
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn current_cpu_ms() -> (u64, u64) {
+    (0, 0)
+}
+
 /// Capture an on-demand snapshot of process RSS and cumulative CPU time.
 pub fn sample_process_metrics() -> ProcessMetrics {
     let (cpu_user_ms, cpu_sys_ms) = current_cpu_ms();
@@ -64,7 +76,7 @@ pub fn sample_process_metrics() -> ProcessMetrics {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
