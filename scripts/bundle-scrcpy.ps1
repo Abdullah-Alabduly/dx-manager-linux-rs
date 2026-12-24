@@ -37,6 +37,6 @@ $SrcDir = Join-Path $TmpExtract "scrcpy-win64-$ScrcpyVersion"
 Copy-Item -Path (Join-Path $SrcDir "*") -Destination $OutDir -Recurse -Force
 Remove-Item -Path $TmpExtract -Recurse -Force
 
-Write-Host "Staged verified scrcpy $ScrcpyVersion Windows runtime in $OutDir:"
+Write-Host "Staged verified scrcpy $ScrcpyVersion Windows runtime in ${OutDir}:"
 & (Join-Path $OutDir "scrcpy.exe") --version | Select-Object -First 2
 Get-ChildItem $OutDir | Format-Table Name, Length -AutoSize
