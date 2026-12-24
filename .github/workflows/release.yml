@@ -112,6 +112,11 @@ jobs:
         shell: pwsh
         run: .\target\release\dx-manager.exe doctor --self-check
 
+      - name: Install NSIS (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
       - name: Package Windows NSIS .exe installer & portable .zip
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
